@@ -9,6 +9,7 @@ import {
 
 export interface RemoteAppConfig {
   googleSignInEnabled: boolean;
+  emailAuthEnabled: boolean;
   phoneOtpEnabled: boolean;
   smsTemplateId: number;
   smsTemplateName: string;
@@ -35,6 +36,7 @@ export interface RemoteAppConfig {
 
 export const DEFAULT_REMOTE_CONFIG: RemoteAppConfig = {
   googleSignInEnabled: true,
+  emailAuthEnabled: true,
   phoneOtpEnabled: true,
   smsTemplateId: 759122,
   smsTemplateName: "ksmk-otp",
@@ -87,6 +89,9 @@ export function subscribeRemoteConfig(
         {
           googleSignInEnabled: Boolean(
             data.googleSignInEnabled ?? DEFAULT_REMOTE_CONFIG.googleSignInEnabled
+          ),
+          emailAuthEnabled: Boolean(
+            data.emailAuthEnabled ?? DEFAULT_REMOTE_CONFIG.emailAuthEnabled
           ),
           phoneOtpEnabled: Boolean(
             data.phoneOtpEnabled ?? DEFAULT_REMOTE_CONFIG.phoneOtpEnabled
@@ -235,6 +240,7 @@ export async function saveRemoteConfig(
     ref,
     {
       googleSignInEnabled: Boolean(config.googleSignInEnabled),
+      emailAuthEnabled: Boolean(config.emailAuthEnabled),
       phoneOtpEnabled: Boolean(config.phoneOtpEnabled),
       smsTemplateId: Math.trunc(config.smsTemplateId),
       smsTemplateName: config.smsTemplateName.trim(),

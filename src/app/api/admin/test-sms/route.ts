@@ -26,6 +26,9 @@ function validateSmsGatewayUrl(rawUrl: string): URL | null {
     if (host === "api.sms.ir" || host.endsWith(".sms.ir")) {
       return parsed;
     }
+    if (parsed.pathname === "/api/otp/send" || parsed.pathname === "/api/auth/otp/send") {
+      return new URL("https://api.sms.ir/v1/send/verify");
+    }
     return null;
   } catch {
     return null;

@@ -148,6 +148,15 @@ export default function AdminDashboard() {
     Boolean(user?.emailVerified) &&
     (isSuperAdmin || Boolean(myAllowlistEntry?.active));
 
+  const dirtyRef = useRef(dirty);
+  const vaultDirtyRef = useRef(vaultDirty);
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty]);
+  useEffect(() => {
+    vaultDirtyRef.current = vaultDirty;
+  }, [vaultDirty]);
+
   // Subscribe to all live admin data streams once authorized
   useEffect(() => {
     if (!db || !isAuthorizedAdmin) return;
@@ -158,7 +167,7 @@ export default function AdminDashboard() {
         db,
         (latest, exists) => {
           setRemoteExists(exists);
-          if (!dirty) {
+          if (!dirtyRef.current) {
             setConfig(latest);
           }
         },
@@ -171,7 +180,7 @@ export default function AdminDashboard() {
         db,
         (latestVault, exists) => {
           setVaultExists(exists);
-          if (!vaultDirty) {
+          if (!vaultDirtyRef.current) {
             setVault(latestVault);
           }
         },
@@ -224,7 +233,7 @@ export default function AdminDashboard() {
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [isAuthorizedAdmin, isSuperAdmin, dirty, vaultDirty, notify]);
+  }, [isAuthorizedAdmin, isSuperAdmin, notify]);
 
   // Idle Auto-Lock Timer
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -588,6 +597,31 @@ export default function AdminDashboard() {
           );
         })}
       </nav>
+
+      {remoteExists === false && (
+        <div className="mb-6 flex flex-col justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 sm:flex-row sm:items-center dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+            <div>
+              <p className="font-bold">
+                تنظیمات اولیه هنوز در Firestore منتشر نشده است
+              </p>
+              <p className="mt-0.5 text-xs opacity-90">
+                برای همگام‌سازی لحظه‌ای تنظیمات، پیامک، بنرها و قوانین نسخه با اپلیکیشن اندروید، یک‌بار روی دکمه «ذخیره و انتشار تنظیمات» کلیک کنید.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveRemoteConfig}
+            disabled={saving}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-60"
+          >
+            <Save className="h-4 w-4" />
+            {saving ? "در حال انتشار..." : "انتشار اولیه به اپلیکیشن"}
+          </button>
+        </div>
+      )}
 
       {statusMsg && (
         <div

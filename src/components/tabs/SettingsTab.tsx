@@ -427,6 +427,29 @@ export default function SettingsTab({
                 onChange={(e) => onUpdateConfig("smsGatewayUrl", e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
               />
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateConfig("smsGatewayUrl", "https://api.sms.ir/v1/send/verify")
+                  }
+                  className="rounded-lg border border-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  مستقیم sms.ir
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateConfig(
+                      "smsGatewayUrl",
+                      "https://rozchin-admin.vercel.app/api/auth/otp/send"
+                    )
+                  }
+                  className="rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                >
+                  درگاه امن بک‌اند (rozchin-admin)
+                </button>
+              </div>
             </div>
 
             <div className="sm:col-span-2">
@@ -455,20 +478,26 @@ export default function SettingsTab({
           </div>
           <div className="space-y-3">
             <SwitchRow
-              label="ورود و ثبت‌نام با جیمیل (Google Sign-In)"
-              description="امکان ورود یک‌کلیکی با Credential Manager در اندروید"
-              checked={config.googleSignInEnabled}
-              onChange={(v) => onUpdateConfig("googleSignInEnabled", v)}
-            />
-            <SwitchRow
               label="ورود با شماره موبایل و کد یکبار مصرف (OTP)"
-              description="نمایش و فعال‌سازی ورود پیامکی sms.ir"
+              description="سریع‌ترین و پایدارترین روش ورود برای کاربران ایران از طریق بک‌اند"
               checked={config.phoneOtpEnabled}
               onChange={(v) => onUpdateConfig("phoneOtpEnabled", v)}
             />
             <SwitchRow
-              label="همگام‌سازی زنده Firestore"
-              description="ذخیره و بازیابی کارها و اهداف کاربر در پایگاه داده ابری"
+              label="حساب اختصاصی ایمیل و رمز عبور (مستقل از گوگل)"
+              description="ثبت‌نام و ورود مستقیم در بک‌اند روزچین با هش scrypt و نشست JWT"
+              checked={config.emailAuthEnabled}
+              onChange={(v) => onUpdateConfig("emailAuthEnabled", v)}
+            />
+            <SwitchRow
+              label="ورود با جیمیل از طریق بک‌اند (Google ID Token)"
+              description="بررسی توکن گوگل در سمت سرور و صدور نشست اختصاصی (بدون اتصال مستقیم به Firebase Auth)"
+              checked={config.googleSignInEnabled}
+              onChange={(v) => onUpdateConfig("googleSignInEnabled", v)}
+            />
+            <SwitchRow
+              label="همگام‌سازی ابری از طریق بک‌اند"
+              description="ذخیره و بازیابی کارها، اهداف و پروفایل همه کاربران با نشست اختصاصی بک‌اند"
               checked={config.cloudSyncEnabled}
               onChange={(v) => onUpdateConfig("cloudSyncEnabled", v)}
             />

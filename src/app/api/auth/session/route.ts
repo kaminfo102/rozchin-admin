@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   authenticateUserRequest,
-  mapUserDocToPublicDto,
+  mapUserRowToPublicDto,
   signSessionJwt,
 } from "@/lib/serverAuth";
 
@@ -21,9 +21,9 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const { claims, userDoc } = auth;
-  const user = userDoc
-    ? mapUserDocToPublicDto(claims.sub, claims.provider, userDoc)
+  const { claims, userRow } = auth;
+  const user = userRow
+    ? mapUserRowToPublicDto(claims.sub, claims.provider, userRow)
     : {
         userId: claims.sub,
         provider: claims.provider,
@@ -35,12 +35,11 @@ export async function GET(req: NextRequest) {
         avatarColorIndex: 0,
         language: "FA",
         themeMode: "LIGHT",
-        accentPalette: "MINT",
+        accentPalette: "VIOLET",
         accountStatus: "ACTIVE" as const,
         adminNote: null,
       };
 
-  // Refresh token if within 14 days of expiry
   const remainingSec = claims.exp - Math.floor(Date.now() / 1000);
   let accessToken: string | undefined;
   let expiresAtMillis: number | undefined;

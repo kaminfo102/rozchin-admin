@@ -11,7 +11,7 @@ const vazirmatn = Vazirmatn({
 export const metadata: Metadata = {
   title: "پنل مدیریت روزچین | Roozchin Admin",
   description:
-    "پنل مدیریت خارجی تنظیمات ورود، سرویس پیامک sms.ir، Google Drive و اطلاعیه‌های زنده اپلیکیشن روزچین",
+    "پنل مدیریت مستقل تنظیمات ورود، سرویس پیامک sms.ir، فضای پشتیبان ابری، اعلان‌ها و بنرهای اپلیکیشن روزچین",
 };
 
 export default function RootLayout({

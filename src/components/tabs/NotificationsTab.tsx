@@ -1,7 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { Firestore } from "firebase/firestore";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   Bell,
   Megaphone,
@@ -18,19 +17,13 @@ import {
   TargetLang,
   UserNotificationCategory,
   UserNotificationItem,
-  deleteBroadcastNotification,
-  deleteTargetedUserNotification,
-  logAdminAction,
-  saveBroadcastNotification,
-  sendTargetedUserNotification,
-  subscribeUserNotificationsForAdmin,
 } from "@/lib/adminModules";
 
 interface NotificationsTabProps {
-  db: Firestore;
-  adminEmail: string;
+  adminToken: string;
   users: ManagedUserRecord[];
   broadcasts: BroadcastNotificationItem[];
+  onRefreshData: () => Promise<void>;
   onNotify: (type: "success" | "error", text: string) => void;
 }
 
@@ -46,10 +39,10 @@ const EMPTY_BROADCAST: BroadcastNotificationInput = {
 };
 
 export default function NotificationsTab({
-  db,
-  adminEmail,
+  adminToken,
   users,
   broadcasts,
+  onRefreshData,
   onNotify,
 }: NotificationsTabProps) {
   const [bForm, setBForm] = useState<BroadcastNotificationInput>(EMPTY_BROADCAST);
@@ -70,33 +63,56 @@ export default function NotificationsTab({
     }
   }, [users, targetUserId]);
 
-  useEffect(() => {
+  const loadSelectedUserNotifs = useCallback(async () => {
     if (!targetUserId) {
       setSelectedUserNotifs([]);
       return;
     }
-    return subscribeUserNotificationsForAdmin(
-      db,
-      targetUserId,
-      (items) => setSelectedUserNotifs(items),
-      (err) => onNotify("error", `خطا در دریافت اعلان‌های کاربر: ${err.message}`)
-    );
-  }, [db, targetUserId, onNotify]);
+    try {
+      const res = await fetch(
+        `/api/admin/users?userId=${encodeURIComponent(targetUserId)}`,
+        {
+          headers: { Authorization: `Bearer ${adminToken}` },
+          cache: "no-store",
+        }
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        notifications?: UserNotificationItem[];
+      };
+      if (res.ok && data.ok) {
+        setSelectedUserNotifs(data.notifications ?? []);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, [adminToken, targetUserId]);
+
+  useEffect(() => {
+    loadSelectedUserNotifs();
+  }, [loadSelectedUserNotifs]);
 
   async function handlePublishBroadcast(e: React.FormEvent) {
     e.preventDefault();
     setSavingBroadcast(true);
     try {
-      const id = await saveBroadcastNotification(db, bForm, adminEmail);
-      await logAdminAction(
-        db,
-        adminEmail,
-        "PUBLISH_BROADCAST",
-        id,
-        `اعلان عمومی «${bForm.title.trim()}» منتشر شد.`,
-        "INFO"
-      );
+      const res = await fetch("/api/admin/notifications", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ kind: "broadcast", ...bForm }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "خطا در ثبت اعلان عمومی.");
+      }
       setBForm(EMPTY_BROADCAST);
+      await onRefreshData();
       onNotify("success", "اعلان عمومی ثبت و در اپلیکیشن کاربران فعال شد.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : "خطا در ثبت اعلان عمومی.");
@@ -107,9 +123,14 @@ export default function NotificationsTab({
 
   async function handleToggleBroadcastActive(item: BroadcastNotificationItem) {
     try {
-      await saveBroadcastNotification(
-        db,
-        {
+      const res = await fetch("/api/admin/notifications", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          kind: "broadcast",
           id: item.id,
           title: item.title,
           body: item.body,
@@ -119,9 +140,16 @@ export default function NotificationsTab({
           targetLang: item.targetLang,
           active: !item.active,
           pinned: item.pinned,
-        },
-        adminEmail
-      );
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "تغییر وضعیت ناموفق بود.");
+      }
+      await onRefreshData();
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : "تغییر وضعیت ناموفق بود.");
     }
@@ -129,15 +157,21 @@ export default function NotificationsTab({
 
   async function handleDeleteBroadcast(item: BroadcastNotificationItem) {
     try {
-      await deleteBroadcastNotification(db, item.id);
-      await logAdminAction(
-        db,
-        adminEmail,
-        "DELETE_BROADCAST",
-        item.id,
-        `اعلان عمومی «${item.title}» حذف شد.`,
-        "WARNING"
+      const res = await fetch(
+        `/api/admin/notifications?kind=broadcast&id=${encodeURIComponent(item.id)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }
       );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "حذف اعلان ناموفق بود.");
+      }
+      await onRefreshData();
       onNotify("success", "اعلان عمومی حذف شد.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : "حذف اعلان ناموفق بود.");
@@ -148,35 +182,59 @@ export default function NotificationsTab({
     e.preventDefault();
     setSendingUserNotif(true);
     try {
-      const notifId = await sendTargetedUserNotification(
-        db,
-        {
+      const res = await fetch("/api/admin/notifications", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          kind: "user",
           userId: targetUserId,
           title: uTitle,
           body: uBody,
           category: uCategory,
           actionLabel: uActionLabel,
           actionUrl: uActionUrl,
-        },
-        adminEmail
-      );
-      await logAdminAction(
-        db,
-        adminEmail,
-        "SEND_USER_NOTIFICATION",
-        `${targetUserId}/${notifId}`,
-        `اعلان اختصاصی «${uTitle.trim()}» ارسال شد.`,
-        "INFO"
-      );
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "خطا در ارسال اعلان اختصاصی.");
+      }
       setUTitle("");
       setUBody("");
       setUActionLabel("");
       setUActionUrl("");
+      await Promise.all([loadSelectedUserNotifs(), onRefreshData()]);
       onNotify("success", "اعلان اختصاصی با موفقیت به کاربر ارسال شد.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : "خطا در ارسال اعلان اختصاصی.");
     } finally {
       setSendingUserNotif(false);
+    }
+  }
+
+  async function handleDeleteTargeted(un: UserNotificationItem) {
+    try {
+      const res = await fetch(
+        `/api/admin/notifications?kind=user&userId=${encodeURIComponent(
+          un.userId
+        )}&id=${encodeURIComponent(un.id)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }
+      );
+      if (res.ok) {
+        await loadSelectedUserNotifs();
+        onNotify("success", "اعلان اختصاصی حذف شد.");
+      }
+    } catch {
+      onNotify("error", "خطا در حذف اعلان اختصاصی.");
     }
   }
 
@@ -500,10 +558,7 @@ export default function NotificationsTab({
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
-                      await deleteTargetedUserNotification(db, un.userId, un.id);
-                      onNotify("success", "اعلان اختصاصی حذف شد.");
-                    }}
+                    onClick={() => handleDeleteTargeted(un)}
                     className="rounded-lg p-1 text-rose-600 hover:bg-rose-50"
                     title="حذف"
                   >

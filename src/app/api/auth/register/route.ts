@@ -1,21 +1,18 @@
-import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
-  fsFetchPublicRemoteConfig,
-  fsFindUsersByField,
-  fsGetDoc,
-  fsPatchDoc,
-  fsSetDoc,
-  fsTimestamp,
-  isServerPersistenceConfigured,
-} from "@/lib/firestoreServer";
+  isPostgresConfigured,
+  pgFetchPublicRemoteConfig,
+  pgQuery,
+} from "@/lib/postgres";
 import {
   IncomingProfilePrefs,
   authenticateUserRequest,
   hashEmailCredId,
   hashPasswordScrypt,
-  mapUserDocToPublicDto,
+  makeDeterministicUserId,
+  mapUserRowToPublicDto,
   normalizeEmail,
+  sanitizeProfilePrefs,
   signSessionJwt,
   validatePassword,
 } from "@/lib/serverAuth";
@@ -24,19 +21,18 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json(
         {
           ok: false,
           code: "SERVER_UNCONFIGURED",
-          message:
-            "پیکربندی پایگاه‌داده در سرور تکمیل نشده است (Service Account).",
+          message: "پیکربندی پایگاه‌داده در سرور تکمیل نشده است (DATABASE_URL).",
         },
         { status: 503 }
       );
     }
 
-    const config = await fsFetchPublicRemoteConfig();
+    const config = await pgFetchPublicRemoteConfig();
     if (!config.emailAuthEnabled) {
       return NextResponse.json(
         {
@@ -81,8 +77,11 @@ export async function POST(req: NextRequest) {
     }
 
     const emailCredId = hashEmailCredId(email);
-    const existingCred = await fsGetDoc(`auth_credentials/${emailCredId}`);
-    if (existingCred) {
+    const existingCred = await pgQuery(
+      "SELECT cred_id FROM auth_credentials WHERE cred_id = $1 LIMIT 1",
+      [emailCredId]
+    );
+    if (existingCred.rows.length > 0) {
       return NextResponse.json(
         {
           ok: false,
@@ -93,7 +92,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Check if an existing authenticated phone session wants to attach this email+password
+    // Support linking email+password to an already authenticated phone session
     let callerUid: string | null = null;
     if (req.headers.get("authorization")?.startsWith("Bearer ")) {
       const auth = await authenticateUserRequest(req);
@@ -102,8 +101,14 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const existingEmailUsers = await fsFindUsersByField("email", email, 1);
-    if (existingEmailUsers.length > 0 && existingEmailUsers[0].id !== callerUid) {
+    const existingEmailUsers = await pgQuery(
+      "SELECT user_id FROM users WHERE email = $1 LIMIT 1",
+      [email]
+    );
+    if (
+      existingEmailUsers.rows.length > 0 &&
+      String(existingEmailUsers.rows[0].user_id) !== callerUid
+    ) {
       return NextResponse.json(
         {
           ok: false,
@@ -115,122 +120,105 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const nowTs = fsTimestamp();
     const passwordHash = hashPasswordScrypt(rawPassword);
-    const rawName = String(
-      body.displayName ?? body.profile?.displayName ?? ""
-    )
+    const rawName = String(body.displayName ?? body.profile?.displayName ?? "")
       .trim()
       .slice(0, 80);
 
     let userId: string;
-    let userData: Record<string, unknown>;
+    let userRow: Record<string, unknown>;
     let isNewAccount = true;
 
     if (callerUid) {
-      const callerSnap = await fsGetDoc(`users/${callerUid}`);
-      if (callerSnap) {
+      const callerRes = await pgQuery(
+        "SELECT * FROM users WHERE user_id = $1 LIMIT 1",
+        [callerUid]
+      );
+      if (callerRes.rows[0]) {
         isNewAccount = false;
-        userId = callerSnap.id;
-        userData = callerSnap.data;
-        const patchFields: Record<string, unknown> = {
-          email,
-          lastActiveAt: nowTs,
-          updatedAt: nowTs,
-        };
-        const mask = ["email", "lastActiveAt", "updatedAt"];
-        if (rawName && (!userData.displayName || userData.displayName === "کاربر روزچین")) {
-          patchFields.displayName = rawName;
-          userData.displayName = rawName;
-          mask.push("displayName");
-        }
-        userData.email = email;
-        await fsPatchDoc(`users/${userId}`, patchFields, mask);
+        userId = String(callerRes.rows[0].user_id);
+        userRow = callerRes.rows[0];
+        const nextName =
+          rawName && (!userRow.display_name || userRow.display_name === "کاربر روزچین")
+            ? rawName
+            : String(userRow.display_name || "کاربر روزچین");
+        await pgQuery(
+          "UPDATE users SET email = $1, display_name = $2, last_active_at = NOW(), updated_at = NOW() WHERE user_id = $3",
+          [email, nextName, userId]
+        );
+        userRow.email = email;
+        userRow.display_name = nextName;
       } else {
         userId = callerUid;
-        userData = {
-          userId,
-          displayName: rawName || email.split("@")[0].slice(0, 40) || "کاربر روزچین",
-          email,
-          phoneNumber: null,
-          roleTitle: null,
-          bio: null,
-          avatarColorIndex: Number(body.profile?.avatarColorIndex ?? 0) || 0,
-          language: body.profile?.language === "EN" ? "EN" : "FA",
-          themeMode: body.profile?.themeMode === "DARK" ? "DARK" : "LIGHT",
-          accentPalette: "MINT",
-          accountStatus: "ACTIVE",
-          sessionCount: 1,
-          lastActiveAt: nowTs,
-          createdAt: nowTs,
-          updatedAt: nowTs,
-        };
-        await fsSetDoc(`users/${userId}`, userData);
+        const prefs = sanitizeProfilePrefs({
+          ...body.profile,
+          displayName: rawName || email.split("@")[0].slice(0, 40),
+        });
+        const inserted = await pgQuery(
+          `INSERT INTO users (
+             user_id, display_name, email, phone_number, role_title, bio,
+             avatar_color_index, language, theme_mode, accent_palette,
+             account_status, session_count, last_active_at, created_at, updated_at
+           ) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,'ACTIVE',1,NOW(),NOW(),NOW())
+           RETURNING *`,
+          [
+            userId,
+            prefs.displayName,
+            email,
+            prefs.roleTitle,
+            prefs.bio,
+            prefs.avatarColorIndex,
+            prefs.language,
+            prefs.themeMode,
+            prefs.accentPalette,
+          ]
+        );
+        userRow = inserted.rows[0];
       }
     } else {
-      const hash = crypto
-        .createHash("sha256")
-        .update(`roozchin_uid_v1:em:${email}`, "utf8")
-        .digest("hex")
-        .slice(0, 28);
-      userId = `usr_em_${hash}`;
-      userData = {
-        userId,
-        displayName: rawName || email.split("@")[0].slice(0, 40) || "کاربر روزچین",
-        email,
-        phoneNumber: null,
-        roleTitle:
-          typeof body.profile?.roleTitle === "string" && body.profile.roleTitle.trim()
-            ? body.profile.roleTitle.trim().slice(0, 80)
-            : null,
-        bio:
-          typeof body.profile?.bio === "string" && body.profile.bio.trim()
-            ? body.profile.bio.trim().slice(0, 300)
-            : null,
-        avatarColorIndex: Math.min(
-          Math.max(Math.trunc(Number(body.profile?.avatarColorIndex ?? 0) || 0), 0),
-          10
-        ),
-        language: body.profile?.language === "EN" ? "EN" : "FA",
-        themeMode: ["LIGHT", "DARK", "SYSTEM"].includes(String(body.profile?.themeMode))
-          ? String(body.profile?.themeMode)
-          : "LIGHT",
-        accentPalette: [
-          "VIOLET",
-          "MINT",
-          "INDIGO",
-          "TEAL",
-          "CORAL",
-          "AMBER",
-          "ROSE",
-        ].includes(String(body.profile?.accentPalette))
-          ? String(body.profile?.accentPalette)
-          : "MINT",
-        accountStatus: "ACTIVE",
-        sessionCount: 1,
-        lastActiveAt: nowTs,
-        createdAt: nowTs,
-        updatedAt: nowTs,
-      };
-      await fsSetDoc(`users/${userId}`, userData);
+      userId = makeDeterministicUserId("usr_em", email);
+      const prefs = sanitizeProfilePrefs({
+        ...body.profile,
+        displayName: rawName || email.split("@")[0].slice(0, 40),
+      });
+      const inserted = await pgQuery(
+        `INSERT INTO users (
+           user_id, display_name, email, phone_number, role_title, bio,
+           avatar_color_index, language, theme_mode, accent_palette,
+           account_status, session_count, last_active_at, created_at, updated_at
+         ) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,'ACTIVE',1,NOW(),NOW(),NOW())
+         ON CONFLICT (user_id) DO UPDATE SET
+           email = EXCLUDED.email,
+           last_active_at = NOW(),
+           updated_at = NOW()
+         RETURNING *`,
+        [
+          userId,
+          prefs.displayName,
+          email,
+          prefs.roleTitle,
+          prefs.bio,
+          prefs.avatarColorIndex,
+          prefs.language,
+          prefs.themeMode,
+          prefs.accentPalette,
+        ]
+      );
+      userRow = inserted.rows[0];
     }
 
-    await fsSetDoc(`auth_credentials/${emailCredId}`, {
-      credId: emailCredId,
-      provider: "EMAIL",
-      userId,
-      email,
-      passwordHash,
-      createdAt: nowTs,
-      updatedAt: nowTs,
-    });
+    await pgQuery(
+      `INSERT INTO auth_credentials (cred_id, provider, user_id, email, password_hash, created_at, updated_at)
+       VALUES ($1, 'EMAIL', $2, $3, $4, NOW(), NOW())`,
+      [emailCredId, userId, email, passwordHash]
+    );
 
     const { token, expiresAtMillis } = signSessionJwt({
       sub: userId,
       provider: "EMAIL",
       email,
       phone:
-        typeof userData.phoneNumber === "string" ? userData.phoneNumber : null,
+        typeof userRow.phone_number === "string" ? userRow.phone_number : null,
     });
 
     return NextResponse.json({
@@ -238,7 +226,7 @@ export async function POST(req: NextRequest) {
       accessToken: token,
       expiresAtMillis,
       isNewAccount,
-      user: mapUserDocToPublicDto(userId, "EMAIL", userData),
+      user: mapUserRowToPublicDto(userId, "EMAIL", userRow),
     });
   } catch {
     return NextResponse.json(

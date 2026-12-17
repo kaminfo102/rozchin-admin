@@ -1,31 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
+import { pgGetServerSmsApiKey } from "@/lib/postgres";
+import { normalizeIranMobile } from "@/lib/serverAuth";
 
 const SMS_IR_VERIFY_URL = "https://api.sms.ir/v1/send/verify";
 
-function normalizeIranMobile(raw: string): string | null {
-  const ascii = raw
-    .trim()
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[\s\-()]/g, "");
+export const dynamic = "force-dynamic";
 
-  let local = ascii;
-  if (ascii.startsWith("+98")) local = "0" + ascii.slice(3);
-  else if (ascii.startsWith("0098")) local = "0" + ascii.slice(4);
-  else if (ascii.startsWith("98") && ascii.length === 12) local = "0" + ascii.slice(2);
-  else if (ascii.startsWith("9") && ascii.length === 10) local = "0" + ascii;
-
-  return /^09\d{9}$/.test(local) ? local : null;
-}
-
-/**
- * Optional HTTPS SMS relay endpoint when the Admin Panel is deployed to Vercel/HTTPS.
- * Configure `SMS_IR_API_KEY` in the web host's environment variables and set `smsGatewayUrl`
- * in Admin Panel to `https://<your-domain>/api/otp/send` to rotate SMS keys without an APK rebuild.
- */
 export async function POST(req: NextRequest) {
   try {
-    const serverApiKey = process.env.SMS_IR_API_KEY?.trim() || "";
+    const serverApiKey = await pgGetServerSmsApiKey();
     if (!serverApiKey) {
       return NextResponse.json(
         { status: -1, message: "Server SMS_IR_API_KEY is not configured." },
@@ -33,7 +16,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = (await req.json()) as {
+    const body = (await req.json().catch(() => ({}))) as {
       mobile?: unknown;
       templateId?: unknown;
       parameters?: unknown;

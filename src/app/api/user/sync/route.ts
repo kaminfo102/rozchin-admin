@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  fsDeleteDoc,
-  fsFetchPublicRemoteConfig,
-  fsGetDoc,
-  fsListCollection,
-  fsPatchDoc,
-  fsSetDoc,
-  fsTimestamp,
-  isServerPersistenceConfigured,
-  timestampIsoToMillis,
-} from "@/lib/firestoreServer";
+  dateToMillis,
+  isPostgresConfigured,
+  pgFetchPublicRemoteConfig,
+  pgQuery,
+  pgWithTransaction,
+} from "@/lib/postgres";
 import {
   authenticateUserRequest,
   hashPhoneAccountId,
@@ -44,7 +40,7 @@ const ALLOWED_ACCENTS = new Set([
 
 export async function GET(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json(
         {
           ok: false,
@@ -69,61 +65,65 @@ export async function GET(req: NextRequest) {
     }
 
     const uid = auth.claims.sub;
-    const [userSnap, taskDocs, goalDocs] = await Promise.all([
-      auth.userDoc ? Promise.resolve({ id: uid, data: auth.userDoc }) : fsGetDoc(`users/${uid}`),
-      fsListCollection(`users/${uid}/tasks`, 300),
-      fsListCollection(`users/${uid}/goals`, 150),
+    const [userRes, taskRes, goalRes] = await Promise.all([
+      auth.userRow
+        ? Promise.resolve({ rows: [auth.userRow] })
+        : pgQuery("SELECT * FROM users WHERE user_id = $1 LIMIT 1", [uid]),
+      pgQuery(
+        "SELECT * FROM user_tasks WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 300",
+        [uid]
+      ),
+      pgQuery(
+        "SELECT * FROM user_goals WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 150",
+        [uid]
+      ),
     ]);
 
-    const profile = userSnap
+    const u = userRes.rows[0];
+    const profile = u
       ? {
           userId: uid,
-          displayName: String(userSnap.data.displayName ?? ""),
-          email:
-            typeof userSnap.data.email === "string" ? userSnap.data.email : null,
-          phoneNumber:
-            typeof userSnap.data.phoneNumber === "string"
-              ? userSnap.data.phoneNumber
-              : null,
-          roleTitle:
-            typeof userSnap.data.roleTitle === "string"
-              ? userSnap.data.roleTitle
-              : null,
-          bio: typeof userSnap.data.bio === "string" ? userSnap.data.bio : null,
-          avatarColorIndex: Number(userSnap.data.avatarColorIndex ?? 0),
-          language: String(userSnap.data.language ?? "FA"),
-          themeMode: String(userSnap.data.themeMode ?? "LIGHT"),
-          accentPalette: String(userSnap.data.accentPalette ?? "MINT"),
-          updatedAtMillis: timestampIsoToMillis(userSnap.data.updatedAt),
+          displayName: String(u.display_name ?? ""),
+          email: typeof u.email === "string" ? u.email : null,
+          phoneNumber: typeof u.phone_number === "string" ? u.phone_number : null,
+          roleTitle: typeof u.role_title === "string" ? u.role_title : null,
+          bio: typeof u.bio === "string" ? u.bio : null,
+          avatarColorIndex: Number(u.avatar_color_index ?? 0),
+          language: String(u.language ?? "FA"),
+          themeMode: String(u.theme_mode ?? "LIGHT"),
+          accentPalette: String(u.accent_palette ?? "VIOLET"),
+          updatedAtMillis: dateToMillis(u.updated_at as Date | string | null),
         }
       : null;
 
-    const tasks = taskDocs.map((d) => ({
-      id: d.id,
-      title: String(d.data.title ?? "Task"),
-      description: String(d.data.description ?? ""),
-      status: String(d.data.status ?? "ACTIVE"),
-      priority: String(d.data.priority ?? "MEDIUM"),
+    const tasks = taskRes.rows.map((r) => ({
+      id: String(r.task_id),
+      title: String(r.title ?? "Task"),
+      description: String(r.description ?? ""),
+      status: String(r.status ?? "ACTIVE"),
+      priority: String(r.priority ?? "MEDIUM"),
       dueEpochDay:
-        typeof d.data.dueEpochDay === "number" ? d.data.dueEpochDay : null,
-      dueTimeMinutes:
-        typeof d.data.dueTimeMinutes === "number"
-          ? d.data.dueTimeMinutes
+        r.due_epoch_day !== null && r.due_epoch_day !== undefined
+          ? Number(r.due_epoch_day)
           : null,
-      goalId: typeof d.data.goalId === "string" ? d.data.goalId : null,
+      dueTimeMinutes:
+        r.due_time_minutes !== null && r.due_time_minutes !== undefined
+          ? Number(r.due_time_minutes)
+          : null,
+      goalId: typeof r.goal_id === "string" ? r.goal_id : null,
       estimatedMinutes:
-        typeof d.data.estimatedMinutes === "number"
-          ? d.data.estimatedMinutes
+        r.estimated_minutes !== null && r.estimated_minutes !== undefined
+          ? Number(r.estimated_minutes)
           : null,
     }));
 
-    const goals = goalDocs.map((d) => ({
-      id: d.id,
-      title: String(d.data.title ?? "Goal"),
-      description: String(d.data.description ?? ""),
-      category: String(d.data.category ?? ""),
-      progressMode: String(d.data.progressMode ?? "MILESTONES"),
-      manualProgress: Number(d.data.manualProgress ?? 0),
+    const goals = goalRes.rows.map((r) => ({
+      id: String(r.goal_id),
+      title: String(r.title ?? "Goal"),
+      description: String(r.description ?? ""),
+      category: String(r.category ?? ""),
+      progressMode: String(r.progress_mode ?? "MILESTONES"),
+      manualProgress: Number(r.manual_progress ?? 0),
     }));
 
     return NextResponse.json({
@@ -179,7 +179,7 @@ interface IncomingGoalBody {
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json(
         {
           ok: false,
@@ -190,7 +190,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const config = await fsFetchPublicRemoteConfig();
+    const config = await pgFetchPublicRemoteConfig();
     if (!config.cloudSyncEnabled) {
       return NextResponse.json(
         {
@@ -222,12 +222,10 @@ export async function POST(req: NextRequest) {
       goals?: IncomingGoalBody[];
     };
 
-    const nowTs = fsTimestamp();
-    const existingProfile = auth.userDoc ?? (await fsGetDoc(`users/${uid}`))?.data ?? null;
-
+    const existingProfile = auth.userRow;
     const rawProf = body.profile ?? {};
     const displayName = String(
-      rawProf.displayName ?? existingProfile?.displayName ?? "کاربر روزچین"
+      rawProf.displayName ?? existingProfile?.display_name ?? "کاربر روزچین"
     )
       .trim()
       .slice(0, 80);
@@ -243,8 +241,8 @@ export async function POST(req: NextRequest) {
         : null;
     const safePhone =
       incomingPhone ??
-      (typeof existingProfile?.phoneNumber === "string"
-        ? existingProfile.phoneNumber
+      (typeof existingProfile?.phone_number === "string"
+        ? existingProfile.phone_number
         : null);
 
     const roleTitle =
@@ -263,67 +261,70 @@ export async function POST(req: NextRequest) {
     const language = ALLOWED_LANGUAGES.has(rawLang) ? rawLang : "FA";
     const rawTheme = String(rawProf.themeMode ?? "LIGHT");
     const themeMode = ALLOWED_THEMES.has(rawTheme) ? rawTheme : "LIGHT";
-    const rawAccent = String(rawProf.accentPalette ?? "MINT");
-    const accentPalette = ALLOWED_ACCENTS.has(rawAccent) ? rawAccent : "MINT";
+    const rawAccent = String(rawProf.accentPalette ?? "VIOLET");
+    const accentPalette = ALLOWED_ACCENTS.has(rawAccent) ? rawAccent : "VIOLET";
 
-    if (existingProfile) {
-      await fsPatchDoc(
-        `users/${uid}`,
-        {
+    const incomingTasks = Array.isArray(body.tasks) ? body.tasks.slice(0, 250) : [];
+    const incomingGoals = Array.isArray(body.goals) ? body.goals.slice(0, 100) : [];
+
+    const validTasks = incomingTasks
+      .map((t) => ({ ...t, cleanId: String(t.id ?? "").trim() }))
+      .filter((t) => isValidDocId(t.cleanId));
+    const validGoals = incomingGoals
+      .map((g) => ({ ...g, cleanId: String(g.id ?? "").trim() }))
+      .filter((g) => isValidDocId(g.cleanId));
+
+    await pgWithTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO users (
+           user_id, display_name, email, phone_number, role_title, bio,
+           avatar_color_index, language, theme_mode, accent_palette,
+           account_status, session_count, last_active_at, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ACTIVE',1,NOW(),NOW(),NOW())
+         ON CONFLICT (user_id) DO UPDATE SET
+           display_name = EXCLUDED.display_name,
+           email = COALESCE(EXCLUDED.email, users.email),
+           phone_number = COALESCE(EXCLUDED.phone_number, users.phone_number),
+           role_title = EXCLUDED.role_title,
+           bio = EXCLUDED.bio,
+           avatar_color_index = EXCLUDED.avatar_color_index,
+           language = EXCLUDED.language,
+           theme_mode = EXCLUDED.theme_mode,
+           accent_palette = EXCLUDED.accent_palette,
+           last_active_at = NOW(),
+           updated_at = NOW()`,
+        [
+          uid,
           displayName,
-          email: safeEmail,
-          phoneNumber: safePhone,
+          safeEmail,
+          safePhone,
           roleTitle,
           bio,
           avatarColorIndex,
           language,
           themeMode,
           accentPalette,
-          lastActiveAt: nowTs,
-          updatedAt: nowTs,
-        },
-        [
-          "displayName",
-          "email",
-          "phoneNumber",
-          "roleTitle",
-          "bio",
-          "avatarColorIndex",
-          "language",
-          "themeMode",
-          "accentPalette",
-          "lastActiveAt",
-          "updatedAt",
         ]
       );
-    } else {
-      await fsSetDoc(`users/${uid}`, {
-        userId: uid,
-        displayName,
-        email: safeEmail,
-        phoneNumber: safePhone,
-        roleTitle,
-        bio,
-        avatarColorIndex,
-        language,
-        themeMode,
-        accentPalette,
-        accountStatus: "ACTIVE",
-        sessionCount: 1,
-        lastActiveAt: nowTs,
-        createdAt: nowTs,
-        updatedAt: nowTs,
-      });
-    }
 
-    if (safePhone) {
-      const pHash = hashPhoneAccountId(safePhone);
-      const pSnap = await fsGetDoc(`phone_accounts/${pHash}`).catch(() => null);
-      if (pSnap) {
-        await fsPatchDoc(
-          `phone_accounts/${pHash}`,
-          {
-            phoneMasked: maskPhoneNumber(safePhone),
+      if (safePhone) {
+        const pHash = hashPhoneAccountId(safePhone);
+        await client.query(
+          `UPDATE phone_accounts SET
+             phone_masked = $1,
+             display_name = $2,
+             role_title = $3,
+             bio = $4,
+             avatar_color_index = $5,
+             language = $6,
+             theme_mode = $7,
+             accent_palette = $8,
+             linked_uid = $9,
+             linked_email = COALESCE($10, linked_email),
+             updated_at = NOW()
+           WHERE phone_hash = $11`,
+          [
+            maskPhoneNumber(safePhone),
             displayName,
             roleTitle,
             bio,
@@ -331,105 +332,49 @@ export async function POST(req: NextRequest) {
             language,
             themeMode,
             accentPalette,
-            linkedUid: uid,
-            ...(safeEmail ? { linkedEmail: safeEmail } : {}),
-            updatedAt: nowTs,
-          },
-          [
-            "phoneMasked",
-            "displayName",
-            "roleTitle",
-            "bio",
-            "avatarColorIndex",
-            "language",
-            "themeMode",
-            "accentPalette",
-            "linkedUid",
-            ...(safeEmail ? ["linkedEmail"] : []),
-            "updatedAt",
+            uid,
+            safeEmail,
+            pHash,
           ]
-        ).catch(() => undefined);
-      }
-    }
-
-    const incomingTasks = Array.isArray(body.tasks) ? body.tasks.slice(0, 250) : [];
-    const incomingGoals = Array.isArray(body.goals) ? body.goals.slice(0, 100) : [];
-
-    const [existingTasks, existingGoals] = await Promise.all([
-      fsListCollection(`users/${uid}/tasks`, 300),
-      fsListCollection(`users/${uid}/goals`, 150),
-    ]);
-    const existingTaskMap = new Map(existingTasks.map((t) => [t.id, t.data]));
-    const existingGoalMap = new Map(existingGoals.map((g) => [g.id, g.data]));
-
-    const keptTaskIds = new Set<string>();
-    const keptGoalIds = new Set<string>();
-
-    const ops: Array<Promise<void>> = [];
-
-    for (const rawTask of incomingTasks) {
-      const id = String(rawTask.id ?? "").trim();
-      if (!isValidDocId(id)) continue;
-      keptTaskIds.add(id);
-
-      const title = String(rawTask.title ?? "").trim().slice(0, 200) || "Task";
-      const description = String(rawTask.description ?? "").slice(0, 2000);
-      const rawStatus = String(rawTask.status ?? "ACTIVE");
-      const status = ALLOWED_TASK_STATUS.has(rawStatus) ? rawStatus : "ACTIVE";
-      const rawPriority = String(rawTask.priority ?? "MEDIUM");
-      const priority = ALLOWED_PRIORITY.has(rawPriority) ? rawPriority : "MEDIUM";
-      const dueEpochDay =
-        typeof rawTask.dueEpochDay === "number" && Number.isFinite(rawTask.dueEpochDay)
-          ? Math.trunc(rawTask.dueEpochDay)
-          : null;
-      const dueTimeMinutes =
-        typeof rawTask.dueTimeMinutes === "number" &&
-        Number.isFinite(rawTask.dueTimeMinutes)
-          ? Math.min(Math.max(Math.trunc(rawTask.dueTimeMinutes), 0), 1439)
-          : null;
-      const goalId =
-        typeof rawTask.goalId === "string" && rawTask.goalId.trim()
-          ? rawTask.goalId.trim().slice(0, 128)
-          : null;
-      const estimatedMinutes =
-        typeof rawTask.estimatedMinutes === "number" &&
-        Number.isFinite(rawTask.estimatedMinutes)
-          ? Math.min(Math.max(Math.trunc(rawTask.estimatedMinutes), 1), 1440)
-          : null;
-
-      const prev = existingTaskMap.get(id);
-      if (prev) {
-        ops.push(
-          fsPatchDoc(
-            `users/${uid}/tasks/${id}`,
-            {
-              title,
-              description,
-              status,
-              priority,
-              dueEpochDay,
-              dueTimeMinutes,
-              goalId,
-              estimatedMinutes,
-              updatedAt: nowTs,
-            },
-            [
-              "title",
-              "description",
-              "status",
-              "priority",
-              "dueEpochDay",
-              "dueTimeMinutes",
-              "goalId",
-              "estimatedMinutes",
-              "updatedAt",
-            ]
-          )
         );
-      } else {
-        ops.push(
-          fsSetDoc(`users/${uid}/tasks/${id}`, {
-            userId: uid,
+      }
+
+      await client.query("DELETE FROM user_tasks WHERE user_id = $1", [uid]);
+      for (const rawTask of validTasks) {
+        const title = String(rawTask.title ?? "").trim().slice(0, 200) || "Task";
+        const description = String(rawTask.description ?? "").slice(0, 2000);
+        const rawStatus = String(rawTask.status ?? "ACTIVE");
+        const status = ALLOWED_TASK_STATUS.has(rawStatus) ? rawStatus : "ACTIVE";
+        const rawPriority = String(rawTask.priority ?? "MEDIUM");
+        const priority = ALLOWED_PRIORITY.has(rawPriority) ? rawPriority : "MEDIUM";
+        const dueEpochDay =
+          typeof rawTask.dueEpochDay === "number" && Number.isFinite(rawTask.dueEpochDay)
+            ? Math.trunc(rawTask.dueEpochDay)
+            : null;
+        const dueTimeMinutes =
+          typeof rawTask.dueTimeMinutes === "number" &&
+          Number.isFinite(rawTask.dueTimeMinutes)
+            ? Math.min(Math.max(Math.trunc(rawTask.dueTimeMinutes), 0), 1439)
+            : null;
+        const goalId =
+          typeof rawTask.goalId === "string" && rawTask.goalId.trim()
+            ? rawTask.goalId.trim().slice(0, 128)
+            : null;
+        const estimatedMinutes =
+          typeof rawTask.estimatedMinutes === "number" &&
+          Number.isFinite(rawTask.estimatedMinutes)
+            ? Math.min(Math.max(Math.trunc(rawTask.estimatedMinutes), 1), 1440)
+            : null;
+
+        await client.query(
+          `INSERT INTO user_tasks (
+             user_id, task_id, title, description, status, priority,
+             due_epoch_day, due_time_minutes, goal_id, estimated_minutes,
+             created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW(),NOW())`,
+          [
+            uid,
+            rawTask.cleanId,
             title,
             description,
             status,
@@ -438,87 +383,43 @@ export async function POST(req: NextRequest) {
             dueTimeMinutes,
             goalId,
             estimatedMinutes,
-            createdAt: nowTs,
-            updatedAt: nowTs,
-          })
+          ]
         );
       }
-    }
 
-    for (const rawGoal of incomingGoals) {
-      const id = String(rawGoal.id ?? "").trim();
-      if (!isValidDocId(id)) continue;
-      keptGoalIds.add(id);
-
-      const title = String(rawGoal.title ?? "").trim().slice(0, 160) || "Goal";
-      const description = String(rawGoal.description ?? "").slice(0, 1000);
-      const category = String(rawGoal.category ?? "").slice(0, 80);
-      const rawMode = String(rawGoal.progressMode ?? "MILESTONES");
-      const progressMode = ALLOWED_GOAL_MODES.has(rawMode) ? rawMode : "MILESTONES";
-      const manualProgress = Math.min(
-        Math.max(Number(rawGoal.manualProgress ?? 0) || 0, 0),
-        1
-      );
-
-      const prev = existingGoalMap.get(id);
-      if (prev) {
-        ops.push(
-          fsPatchDoc(
-            `users/${uid}/goals/${id}`,
-            {
-              title,
-              description,
-              category,
-              progressMode,
-              manualProgress,
-              updatedAt: nowTs,
-            },
-            [
-              "title",
-              "description",
-              "category",
-              "progressMode",
-              "manualProgress",
-              "updatedAt",
-            ]
-          )
+      await client.query("DELETE FROM user_goals WHERE user_id = $1", [uid]);
+      for (const rawGoal of validGoals) {
+        const title = String(rawGoal.title ?? "").trim().slice(0, 160) || "Goal";
+        const description = String(rawGoal.description ?? "").slice(0, 1000);
+        const category = String(rawGoal.category ?? "").slice(0, 80);
+        const rawMode = String(rawGoal.progressMode ?? "MILESTONES");
+        const progressMode = ALLOWED_GOAL_MODES.has(rawMode) ? rawMode : "MILESTONES";
+        const manualProgress = Math.min(
+          Math.max(Number(rawGoal.manualProgress ?? 0) || 0, 0),
+          1
         );
-      } else {
-        ops.push(
-          fsSetDoc(`users/${uid}/goals/${id}`, {
-            userId: uid,
+
+        await client.query(
+          `INSERT INTO user_goals (
+             user_id, goal_id, title, description, category, progress_mode, manual_progress,
+             created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),NOW())`,
+          [
+            uid,
+            rawGoal.cleanId,
             title,
             description,
             category,
             progressMode,
             manualProgress,
-            createdAt: nowTs,
-            updatedAt: nowTs,
-          })
+          ]
         );
       }
-    }
-
-    for (const existingTask of existingTasks) {
-      if (!keptTaskIds.has(existingTask.id)) {
-        ops.push(fsDeleteDoc(`users/${uid}/tasks/${existingTask.id}`));
-      }
-    }
-
-    for (const existingGoal of existingGoals) {
-      if (!keptGoalIds.has(existingGoal.id)) {
-        ops.push(fsDeleteDoc(`users/${uid}/goals/${existingGoal.id}`));
-      }
-    }
-
-    // Run writes in controlled batches of 15
-    for (let i = 0; i < ops.length; i += 15) {
-      await Promise.all(ops.slice(i, i + 15));
-    }
+    });
 
     return NextResponse.json({
       ok: true,
-      syncedCount: keptTaskIds.size + keptGoalIds.size,
+      syncedCount: validTasks.length + validGoals.length,
       syncedAtMillis: Date.now(),
     });
   } catch {

@@ -1,36 +1,31 @@
-# پنل مدیریت وب روزچین (Roozchin Admin Panel)
+# پنل مدیریت وب و بک‌اند اختصاصی روزچین (بدون نیاز به VPN و بدون Firebase)
 
-پنل مدیریت خارجی با **Next.js (App Router) + React + TypeScript + Tailwind CSS + Firebase** برای مدیریت زنده تنظیمات اپلیکیشن اندروید روزچین بدون نیاز به انتشار نسخه جدید APK.
+این پروژه با **Next.js (App Router) + React + TypeScript + Tailwind CSS + PostgreSQL** پیاده‌سازی شده است و تمام احراز هویت‌ها، تنظیمات زنده، اعلان‌ها، بنرها و پشتیبان‌گیری رمزگذاری‌شده ابری کاربران را مستقیماً در دیتابیس **PostgreSQL** میزبانی می‌کند (بدون هیچ وابستگی به Firebase، Google Auth یا Google Drive).
 
-## قابلیت‌های مدیریت زنده (`/app_config/settings`)
-- فعال یا غیرفعال‌سازی ورود با **جیمیل (Google Sign-In)** و **شماره موبایل (OTP)**
-- مدیریت زنده مشخصات قالب **sms.ir** (`smsTemplateName`, `smsTemplateId`, `smsOtpParamName`)
-- کنترل دسترسی **همگام‌سازی ابری Firestore** و **بکاپ Google Drive**
-- ارسال **اطلاعیه زنده** یا فعال‌سازی **حالت نگهداری (Maintenance Banner)** روی صفحه امروز اپلیکیشن
+## قابلیت‌های کلیدی
+- **احراز هویت اختصاصی کاربران (بدون VPN):**
+  - ورود و ثبت‌نام خودکار با **شماره موبایل + کد پیامکی sms.ir** (`/api/auth/otp/send`, `/api/auth/otp/verify`)
+  - ورود و ثبت‌نام اختصاصی با **ایمیل و رمز عبور** با هش `scrypt` و توکن `JWT` (`/api/auth/register`, `/api/auth/login`)
+- **همگام‌سازی و گاوصندوق پشتیبان رمزگذاری‌شده ابری (جایگزین Google Drive):**
+  - ذخیره و بازیابی کارها، اهداف و پروفایل در PostgreSQL (`/api/user/sync`)
+  - ذخیره و بازیابی فایل پشتیبان رمزگذاری‌شده `.rbackup` در سرور اختصاصی (`/api/user/backup`)
+- **پنل مدیریت کامل (۶ بخش بدون نیاز به VPN):**
+  - ورود امن مدیر با **ایمیل + رمز عبور** یا **شماره موبایل مدیر + OTP** (در اولین اجرا در صورت تنظیم‌نشدن `ADMIN_PASSCODE` فرم راه‌اندازی اولیه نمایش داده می‌شود)
+  - مدیریت زنده تنظیمات پیامک `sms.ir`، کنترل نسخه و وضعیت نگهداری (`/api/app-config`)
+  - مدیریت کاربران، ارسال اعلان عمومی و اختصاصی، و بنرهای تبلیغاتی بومی
 
-> **نکته امنیتی:** کلید `SMS_IR_API_KEY` هرگز در این پنل یا دیتابیس Firestore ذخیره نمی‌شود و فقط در بخش **Secrets** اپلیکیشن اندروید (`BuildConfig.SMS_IR_API_KEY`) نگهداری می‌شود. دسترسی نوشتن روی `/app_config/settings` در `firestore.rules` نیز منحصراً برای ایمیل تاییدشده `mirzae.uast@gmail.com` قفل شده است.
+## متغیرهای محیطی (`Environment Variables` در Vercel یا سرور)
+- `DATABASE_URL` (الزامی): آدرس اتصال PostgreSQL (مثل Neon، Supabase، سرور داخلی ایران یا Postgres اختصاصی)
+- `AUTH_JWT_SECRET` (پیشنهادی): رشته تصادفی حداقل ۳۲ کاراکتری برای امضای نشست‌های کاربری و مدیریت
+- `SMS_IR_API_KEY` (اختیاری): کلید پیامک `sms.ir` (یا از داخل تب تنظیمات پنل ذخیره شود)
+- `ADMIN_EMAIL` و `ADMIN_PASSCODE` (اختیاری): مشخصات مدیر ارشد اولیه (در صورت خالی بودن، از فرم راه‌اندازی اولیه در صفحه ورود پنل ساخته می‌شود)
+- `ADMIN_PHONE` (اختیاری): شماره موبایل مدیر ارشد برای ورود با کد پیامکی
 
----
-
-## راه‌اندازی و اجرا
-
-### ۱. ثبت Web App در Firebase Console
-1. وارد پروژه Firebase شوید: `gen-lang-client-0236964086`
-2. از بخش **Project Settings → Your apps** گزینه **Add app → Web** را بزنید.
-3. از بخش **Authentication → Settings → Authorized domains** دامنه لوکال (`localhost`) و دامنه نهایی (مثل Vercel یا Firebase Hosting) را تایید کنید.
-
-### ۲. ساخت فایل `.env.local`
+## راه‌اندازی محلی
 ```bash
 cd admin-web
-cp .env.local.example .env.local
-```
-سپس مقادیر `NEXT_PUBLIC_FIREBASE_API_KEY` و `NEXT_PUBLIC_FIREBASE_APP_ID` را از تنظیمات Web App در `.env.local` قرار دهید.
-
-### ۳. اجرا روی سیستم یا انتشار روی Vercel
-```bash
+cp .env.example .env.local
 npm install
 npm run dev
 ```
-سپس آدرس `http://localhost:3000` را باز کنید و با جیمیل `mirzae.uast@gmail.com` وارد شوید.
-
-برای انتشار دائمی می‌توانید پوشه `admin-web` را مستقیماً به **Vercel** متصل کنید و همین متغیرهای محیطی `.env.local` را در بخش Environment Variables وارد نمایید.
+سپس در مرورگر آدرس `http://localhost:3000` را باز کنید. جداول دیتابیس PostgreSQL به‌صورت خودکار در اولین درخواست ساخته می‌شوند.

@@ -1,19 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  fsGetDoc,
-  fsListCollection,
-  fsPatchDoc,
-  fsTimestamp,
-  isServerPersistenceConfigured,
-  timestampIsoToMillis,
-} from "@/lib/firestoreServer";
+import { dateToMillis, isPostgresConfigured, pgQuery } from "@/lib/postgres";
 import { authenticateUserRequest, isValidDocId } from "@/lib/serverAuth";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json({
         ok: true,
         moderation: { accountStatus: "ACTIVE", adminNote: "" },
@@ -30,30 +23,38 @@ export async function GET(req: NextRequest) {
     }
 
     const uid = auth.claims.sub;
-    const [userSnap, notifDocs] = await Promise.all([
-      fsGetDoc(`users/${uid}`),
-      fsListCollection(`users/${uid}/notifications`, 40),
+    const [userRes, notifRes] = await Promise.all([
+      pgQuery("SELECT account_status, admin_note FROM users WHERE user_id = $1 LIMIT 1", [
+        uid,
+      ]),
+      pgQuery(
+        `SELECT id, user_id, title, body, category, action_label, action_url, is_read, created_by, created_at
+         FROM user_notifications
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 40`,
+        [uid]
+      ),
     ]);
 
+    const userRow = userRes.rows[0];
     const accountStatus =
-      userSnap?.data.accountStatus === "SUSPENDED" ? "SUSPENDED" : "ACTIVE";
+      userRow?.account_status === "SUSPENDED" ? "SUSPENDED" : "ACTIVE";
     const adminNote =
-      typeof userSnap?.data.adminNote === "string" ? userSnap.data.adminNote : "";
+      typeof userRow?.admin_note === "string" ? userRow.admin_note : "";
 
-    const notifications = notifDocs
-      .map((d) => ({
-        id: d.id,
-        userId: uid,
-        title: String(d.data.title ?? ""),
-        body: String(d.data.body ?? ""),
-        category: String(d.data.category ?? "INFO"),
-        actionLabel: String(d.data.actionLabel ?? ""),
-        actionUrl: String(d.data.actionUrl ?? ""),
-        read: Boolean(d.data.read),
-        createdBy: String(d.data.createdBy ?? ""),
-        createdAtMillis: timestampIsoToMillis(d.data.createdAt),
-      }))
-      .sort((a, b) => b.createdAtMillis - a.createdAtMillis);
+    const notifications = notifRes.rows.map((r) => ({
+      id: String(r.id),
+      userId: uid,
+      title: String(r.title ?? ""),
+      body: String(r.body ?? ""),
+      category: String(r.category ?? "INFO"),
+      actionLabel: String(r.action_label ?? ""),
+      actionUrl: String(r.action_url ?? ""),
+      read: Boolean(r.is_read),
+      createdBy: String(r.created_by ?? ""),
+      createdAtMillis: dateToMillis(r.created_at as Date | string | null),
+    }));
 
     return NextResponse.json({
       ok: true,
@@ -70,7 +71,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json({ ok: true });
     }
 
@@ -97,15 +98,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true });
     }
 
-    const nowTs = fsTimestamp();
-    await Promise.all(
-      ids.map((id) =>
-        fsPatchDoc(
-          `users/${uid}/notifications/${id}`,
-          { read: true, readAt: nowTs },
-          ["read", "readAt"]
-        ).catch(() => undefined)
-      )
+    await pgQuery(
+      "UPDATE user_notifications SET is_read = TRUE, read_at = NOW() WHERE user_id = $1 AND id = ANY($2::text[])",
+      [uid, ids]
     );
 
     return NextResponse.json({ ok: true });

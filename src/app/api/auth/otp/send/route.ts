@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  fsFetchPublicRemoteConfig,
-  getServerSmsApiKey,
-} from "@/lib/firestoreServer";
+  pgFetchPublicRemoteConfig,
+  pgGetServerSmsApiKey,
+} from "@/lib/postgres";
 import {
   checkOtpSendCooldown,
   createOtpChallenge,
@@ -34,7 +34,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const config = await fsFetchPublicRemoteConfig();
+    const config = await pgFetchPublicRemoteConfig();
     if (!config.phoneOtpEnabled) {
       return NextResponse.json(
         {
@@ -64,8 +64,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const apiKey = await getServerSmsApiKey();
-    if (!apiKey || apiKey === "YOUR_SMS_IR_API_KEY") {
+    const apiKey = await pgGetServerSmsApiKey();
+    if (!apiKey) {
       return NextResponse.json(
         {
           ok: false,

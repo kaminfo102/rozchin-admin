@@ -1,16 +1,8 @@
 import crypto from "node:crypto";
 import { NextRequest } from "next/server";
-import {
-  fsFindUsersByField,
-  fsGetDoc,
-  fsPatchDoc,
-  fsSetDoc,
-  fsTimestamp,
-  getAllowedGoogleClientIds,
-  isServerPersistenceConfigured,
-} from "@/lib/firestoreServer";
+import { isPostgresConfigured, pgQuery } from "@/lib/postgres";
 
-export type AuthProviderType = "PHONE" | "EMAIL" | "GOOGLE";
+export type AuthProviderType = "PHONE" | "EMAIL";
 
 export interface SessionJwtPayload {
   sub: string;
@@ -67,18 +59,13 @@ const g = globalThis as unknown as {
     string,
     { attemptsLeft: number; used: boolean; expiresAtMs: number }
   >;
-  __roozchinOtpSendRate?: Map<string, { lastSentMs: number; countWindowStartMs: number; count: number }>;
-  __roozchinGoogleCerts?: { keys: JsonWebKeyWithKid[]; expiresAtMs: number };
+  __roozchinOtpSendRate?: Map<
+    string,
+    { lastSentMs: number; countWindowStartMs: number; count: number }
+  >;
 };
 
-interface JsonWebKeyWithKid extends crypto.JsonWebKey {
-  kid?: string;
-  kty?: string;
-  alg?: string;
-  use?: string;
-}
-
-function getSigningKey(): Buffer {
+export function getSigningKey(): Buffer {
   const configured = process.env.AUTH_JWT_SECRET?.trim() || "";
   if (configured.length >= 16) {
     return crypto.createHash("sha256").update(configured).digest();
@@ -93,7 +80,7 @@ export function isJwtSecretConfigured(): boolean {
   return (process.env.AUTH_JWT_SECRET?.trim().length ?? 0) >= 16;
 }
 
-function b64UrlEncode(data: Buffer | string): string {
+export function b64UrlEncode(data: Buffer | string): string {
   return Buffer.from(data)
     .toString("base64")
     .replace(/\+/g, "-")
@@ -101,7 +88,7 @@ function b64UrlEncode(data: Buffer | string): string {
     .replace(/=+$/g, "");
 }
 
-function b64UrlDecode(str: string): Buffer {
+export function b64UrlDecode(str: string): Buffer {
   const padLen = (4 - (str.length % 4)) % 4;
   const base64 = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
   return Buffer.from(base64, "base64");
@@ -157,14 +144,6 @@ export function hashEmailCredId(email: string): string {
     .update(`roozchin_email_v1:${email}`, "utf8")
     .digest("hex");
   return `em_${digest}`;
-}
-
-export function hashGoogleCredId(sub: string): string {
-  const digest = crypto
-    .createHash("sha256")
-    .update(`roozchin_google_v1:${sub}`, "utf8")
-    .digest("hex");
-  return `gg_${digest}`;
 }
 
 export function validatePassword(raw: string): string | null {
@@ -253,7 +232,6 @@ export function verifySessionJwt(token: string): SessionJwtPayload | null {
 
     const header = JSON.parse(b64UrlDecode(headerB64).toString("utf8")) as {
       alg?: string;
-      typ?: string;
     };
     if (header.alg !== "HS256") return null;
 
@@ -270,11 +248,7 @@ export function verifySessionJwt(token: string): SessionJwtPayload | null {
     ) {
       return null;
     }
-    if (
-      payload.provider !== "PHONE" &&
-      payload.provider !== "EMAIL" &&
-      payload.provider !== "GOOGLE"
-    ) {
+    if (payload.provider !== "PHONE" && payload.provider !== "EMAIL") {
       return null;
     }
     return payload;
@@ -290,7 +264,7 @@ export async function authenticateUserRequest(
   | {
       ok: true;
       claims: SessionJwtPayload;
-      userDoc: Record<string, unknown> | null;
+      userRow: Record<string, unknown> | null;
     }
   | {
       ok: false;
@@ -320,31 +294,33 @@ export async function authenticateUserRequest(
     };
   }
 
-  let userDoc: Record<string, unknown> | null = null;
-  if (options.checkModeration !== false && isServerPersistenceConfigured()) {
+  let userRow: Record<string, unknown> | null = null;
+  if (options.checkModeration !== false && isPostgresConfigured()) {
     try {
-      const snap = await fsGetDoc(`users/${claims.sub}`);
-      userDoc = snap?.data ?? null;
-      if (userDoc && userDoc.accountStatus === "SUSPENDED") {
+      const res = await pgQuery("SELECT * FROM users WHERE user_id = $1 LIMIT 1", [
+        claims.sub,
+      ]);
+      userRow = res.rows[0] ?? null;
+      if (userRow && userRow.account_status === "SUSPENDED") {
         return {
           ok: false,
           status: 403,
           code: "SUSPENDED",
           message: "دسترسی حساب کاربری شما توسط مدیریت محدود شده است.",
           adminNote:
-            typeof userDoc.adminNote === "string" ? userDoc.adminNote : null,
+            typeof userRow.admin_note === "string" ? userRow.admin_note : null,
         };
       }
     } catch {
-      // Allow token-authenticated check to bubble DB errors to route if needed
+      // Allow route handler to decide on DB errors
     }
   }
 
-  return { ok: true, claims, userDoc };
+  return { ok: true, claims, userRow };
 }
 
 /* =========================================================
- * OTP RATE LIMITING & SIGNED CHALLENGE STATE
+ * OTP RATE LIMITING & CHALLENGE STATE (POSTGRES + MEMORY)
  * ========================================================= */
 
 export function generateNumericOtp(length: number): string {
@@ -447,15 +423,13 @@ export async function createOtpChallenge(params: {
     expiresAtMs: expiresAtMillis,
   });
 
-  if (isServerPersistenceConfigured()) {
-    await fsSetDoc(`otp_challenges/${vid}`, {
-      vid,
-      mobile: params.mobile,
-      attemptsLeft: maxAttempts,
-      used: false,
-      expiresAtMillis,
-      createdAt: fsTimestamp(now),
-    }).catch(() => undefined);
+  if (isPostgresConfigured()) {
+    await pgQuery(
+      `INSERT INTO otp_challenges (vid, mobile, attempts_left, used, expires_at_ms, created_at)
+       VALUES ($1, $2, $3, FALSE, $4, NOW())
+       ON CONFLICT (vid) DO NOTHING`,
+      [vid, params.mobile, maxAttempts, expiresAtMillis]
+    ).catch(() => undefined);
   }
 
   return { verificationId: vid, challengeToken, expiresAtMillis };
@@ -538,16 +512,18 @@ export async function verifyOtpChallenge(params: {
     };
   }
 
-  // Check persistent challenge guard first (cross-instance replay & brute-force protection)
-  let persistentState: Record<string, unknown> | null = null;
-  if (isServerPersistenceConfigured()) {
-    persistentState = await fsGetDoc(`otp_challenges/${decoded.vid}`)
-      .then((d) => d?.data ?? null)
+  let persistentRow: { attempts_left?: number; used?: boolean } | null = null;
+  if (isPostgresConfigured()) {
+    persistentRow = await pgQuery<{ attempts_left: number; used: boolean }>(
+      "SELECT attempts_left, used FROM otp_challenges WHERE vid = $1 LIMIT 1",
+      [decoded.vid]
+    )
+      .then((r) => r.rows[0] ?? null)
       .catch(() => null);
   }
 
   const mem = getMemoryChallenges().get(decoded.vid);
-  const alreadyUsed = Boolean(persistentState?.used) || Boolean(mem?.used);
+  const alreadyUsed = Boolean(persistentRow?.used) || Boolean(mem?.used);
   if (alreadyUsed) {
     return {
       ok: false,
@@ -557,8 +533,8 @@ export async function verifyOtpChallenge(params: {
   }
 
   const attemptsLeft =
-    typeof persistentState?.attemptsLeft === "number"
-      ? persistentState.attemptsLeft
+    typeof persistentRow?.attempts_left === "number"
+      ? persistentRow.attempts_left
       : mem?.attemptsLeft ?? decoded.maxAttempts;
 
   if (attemptsLeft <= 0) {
@@ -587,12 +563,11 @@ export async function verifyOtpChallenge(params: {
       used: false,
       expiresAtMs: decoded.exp,
     });
-    if (isServerPersistenceConfigured() && persistentState) {
-      await fsPatchDoc(
-        `otp_challenges/${decoded.vid}`,
-        { attemptsLeft: nextAttempts },
-        ["attemptsLeft"]
-      ).catch(() => undefined);
+    if (isPostgresConfigured() && persistentRow) {
+      await pgQuery("UPDATE otp_challenges SET attempts_left = $1 WHERE vid = $2", [
+        nextAttempts,
+        decoded.vid,
+      ]).catch(() => undefined);
     }
     if (nextAttempts <= 0) {
       return {
@@ -608,17 +583,15 @@ export async function verifyOtpChallenge(params: {
     };
   }
 
-  // Mark challenge single-use
   getMemoryChallenges().set(decoded.vid, {
     attemptsLeft: 0,
     used: true,
     expiresAtMs: decoded.exp,
   });
-  if (isServerPersistenceConfigured() && persistentState) {
-    await fsPatchDoc(
-      `otp_challenges/${decoded.vid}`,
-      { used: true, attemptsLeft: 0 },
-      ["used", "attemptsLeft"]
+  if (isPostgresConfigured() && persistentRow) {
+    await pgQuery(
+      "UPDATE otp_challenges SET used = TRUE, attempts_left = 0 WHERE vid = $1",
+      [decoded.vid]
     ).catch(() => undefined);
   }
 
@@ -626,157 +599,37 @@ export async function verifyOtpChallenge(params: {
 }
 
 /* =========================================================
- * GOOGLE ID TOKEN SERVER-SIDE VERIFICATION
+ * USER PROFILES & POSTGRESQL RESOLUTION
  * ========================================================= */
 
-async function fetchGoogleJwks(): Promise<JsonWebKeyWithKid[]> {
-  const cached = g.__roozchinGoogleCerts;
-  if (cached && cached.expiresAtMs > Date.now()) {
-    return cached.keys;
-  }
-
-  const res = await fetch("https://www.googleapis.com/oauth2/v3/certs", {
-    cache: "no-store",
-  });
-  if (!res.ok) {
-    throw new Error(`GOOGLE_CERTS_HTTP_${res.status}`);
-  }
-  const cacheControl = res.headers.get("cache-control") || "";
-  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
-  const ttlSec = maxAgeMatch ? Math.min(Number(maxAgeMatch[1]), 3600) : 900;
-  const json = (await res.json()) as { keys?: JsonWebKeyWithKid[] };
-  const keys = Array.isArray(json.keys) ? json.keys : [];
-  g.__roozchinGoogleCerts = {
-    keys,
-    expiresAtMs: Date.now() + ttlSec * 1000,
-  };
-  return keys;
-}
-
-export interface VerifiedGoogleIdentity {
-  sub: string;
-  email: string;
-  name: string;
-}
-
-export async function verifyGoogleIdTokenServerSide(
-  idToken: string
-): Promise<VerifiedGoogleIdentity> {
-  const token = idToken.trim();
-  const parts = token.split(".");
-  if (parts.length !== 3) {
-    throw new Error("توکن گوگل نامعتبر است.");
-  }
-
-  const allowedClientIds = await getAllowedGoogleClientIds();
-  const nowSec = Math.floor(Date.now() / 1000);
-
-  let verifiedPayload: {
-    sub?: string;
-    email?: string;
-    email_verified?: boolean | string;
-    name?: string;
-    aud?: string;
-    iss?: string;
-    exp?: number | string;
-  } | null = null;
-
-  try {
-    const header = JSON.parse(b64UrlDecode(parts[0]).toString("utf8")) as {
-      alg?: string;
-      kid?: string;
-    };
-    if (header.alg !== "RS256" || !header.kid) {
-      throw new Error("Unsupported Google JWT header");
-    }
-    const keys = await fetchGoogleJwks();
-    const jwk = keys.find((k) => k.kid === header.kid);
-    if (!jwk) {
-      throw new Error("Matching Google JWK not found");
-    }
-    const pubKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
-    const verifier = crypto.createVerify("RSA-SHA256");
-    verifier.update(`${parts[0]}.${parts[1]}`);
-    const sigBuf = b64UrlDecode(parts[2]);
-    if (!verifier.verify(pubKey, sigBuf)) {
-      throw new Error("Google JWT signature mismatch");
-    }
-    verifiedPayload = JSON.parse(b64UrlDecode(parts[1]).toString("utf8"));
-  } catch {
-    // Fallback to Google tokeninfo endpoint only if JWK rotation/parse encountered an issue
-    const infoRes = await fetch(
-      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`,
-      { cache: "no-store" }
-    );
-    if (!infoRes.ok) {
-      throw new Error("بررسی توکن گوگل توسط سرور انجام نشد.");
-    }
-    verifiedPayload = (await infoRes.json()) as typeof verifiedPayload;
-  }
-
-  if (!verifiedPayload) {
-    throw new Error("اطلاعات حساب گوگل قابل استخراج نبود.");
-  }
-
-  const iss = String(verifiedPayload.iss || "");
-  if (iss !== "https://accounts.google.com" && iss !== "accounts.google.com") {
-    throw new Error("صادرکننده توکن گوگل نامعتبر است.");
-  }
-
-  const aud = String(verifiedPayload.aud || "");
-  if (!allowedClientIds.includes(aud)) {
-    throw new Error("شناسه کلاینت گوگل با پیکربندی سرور مطابقت ندارد.");
-  }
-
-  const exp = Number(verifiedPayload.exp || 0);
-  if (!Number.isFinite(exp) || exp <= nowSec) {
-    throw new Error("توکن گوگل منقضی شده است؛ لطفاً دوباره تلاش کنید.");
-  }
-
-  const emailVerified =
-    verifiedPayload.email_verified === true ||
-    verifiedPayload.email_verified === "true";
-  const email = normalizeEmail(String(verifiedPayload.email || ""));
-  const sub = String(verifiedPayload.sub || "").trim();
-
-  if (!emailVerified || !email || !sub) {
-    throw new Error("ایمیل حساب گوگل تایید شده نیست.");
-  }
-
-  return {
-    sub,
-    email,
-    name: String(verifiedPayload.name || "").trim().slice(0, 80),
-  };
-}
-
-/* =========================================================
- * UNIFIED USER RESOLUTION & MODERATION
- * ========================================================= */
-
-function sanitizeProfilePrefs(
+export function sanitizeProfilePrefs(
   prefs: IncomingProfilePrefs | undefined,
   existing?: Record<string, unknown> | null
 ) {
-  const exName = typeof existing?.displayName === "string" ? existing.displayName : "";
+  const exName =
+    typeof existing?.display_name === "string" ? existing.display_name : "";
   const inName = typeof prefs?.displayName === "string" ? prefs.displayName.trim() : "";
   const displayName = (exName || inName || "کاربر روزچین").slice(0, 80);
 
-  const exRole = typeof existing?.roleTitle === "string" ? existing.roleTitle : null;
+  const exRole =
+    typeof existing?.role_title === "string" && existing.role_title
+      ? existing.role_title
+      : null;
   const inRole =
     typeof prefs?.roleTitle === "string" && prefs.roleTitle.trim()
       ? prefs.roleTitle.trim().slice(0, 80)
       : null;
 
-  const exBio = typeof existing?.bio === "string" ? existing.bio : null;
+  const exBio =
+    typeof existing?.bio === "string" && existing.bio ? existing.bio : null;
   const inBio =
     typeof prefs?.bio === "string" && prefs.bio.trim()
       ? prefs.bio.trim().slice(0, 300)
       : null;
 
   const rawAvatar =
-    typeof existing?.avatarColorIndex === "number"
-      ? existing.avatarColorIndex
+    typeof existing?.avatar_color_index === "number"
+      ? existing.avatar_color_index
       : typeof prefs?.avatarColorIndex === "number"
         ? prefs.avatarColorIndex
         : 0;
@@ -791,20 +644,20 @@ function sanitizeProfilePrefs(
   const language = ALLOWED_LANGUAGES.has(rawLang) ? rawLang : "FA";
 
   const rawTheme =
-    typeof existing?.themeMode === "string"
-      ? existing.themeMode
+    typeof existing?.theme_mode === "string"
+      ? existing.theme_mode
       : typeof prefs?.themeMode === "string"
         ? prefs.themeMode
         : "LIGHT";
   const themeMode = ALLOWED_THEMES.has(rawTheme) ? rawTheme : "LIGHT";
 
   const rawAccent =
-    typeof existing?.accentPalette === "string"
-      ? existing.accentPalette
+    typeof existing?.accent_palette === "string"
+      ? existing.accent_palette
       : typeof prefs?.accentPalette === "string"
         ? prefs.accentPalette
-        : "MINT";
-  const accentPalette = ALLOWED_ACCENTS.has(rawAccent) ? rawAccent : "MINT";
+        : "VIOLET";
+  const accentPalette = ALLOWED_ACCENTS.has(rawAccent) ? rawAccent : "VIOLET";
 
   return {
     displayName,
@@ -817,34 +670,34 @@ function sanitizeProfilePrefs(
   };
 }
 
-export function mapUserDocToPublicDto(
+export function mapUserRowToPublicDto(
   userId: string,
   provider: AuthProviderType,
-  data: Record<string, unknown>
+  row: Record<string, unknown>
 ): PublicUserDto {
   return {
     userId,
     provider,
-    displayName: String(data.displayName ?? "کاربر روزچین"),
-    email: typeof data.email === "string" && data.email ? data.email : null,
+    displayName: String(row.display_name ?? "کاربر روزچین"),
+    email: typeof row.email === "string" && row.email ? row.email : null,
     phoneNumber:
-      typeof data.phoneNumber === "string" && data.phoneNumber
-        ? data.phoneNumber
+      typeof row.phone_number === "string" && row.phone_number
+        ? row.phone_number
         : null,
     roleTitle:
-      typeof data.roleTitle === "string" && data.roleTitle ? data.roleTitle : null,
-    bio: typeof data.bio === "string" && data.bio ? data.bio : null,
-    avatarColorIndex: Number(data.avatarColorIndex ?? 0),
-    language: String(data.language ?? "FA"),
-    themeMode: String(data.themeMode ?? "LIGHT"),
-    accentPalette: String(data.accentPalette ?? "MINT"),
-    accountStatus: data.accountStatus === "SUSPENDED" ? "SUSPENDED" : "ACTIVE",
+      typeof row.role_title === "string" && row.role_title ? row.role_title : null,
+    bio: typeof row.bio === "string" && row.bio ? row.bio : null,
+    avatarColorIndex: Number(row.avatar_color_index ?? 0),
+    language: String(row.language ?? "FA"),
+    themeMode: String(row.theme_mode ?? "LIGHT"),
+    accentPalette: String(row.accent_palette ?? "VIOLET"),
+    accountStatus: row.account_status === "SUSPENDED" ? "SUSPENDED" : "ACTIVE",
     adminNote:
-      typeof data.adminNote === "string" && data.adminNote ? data.adminNote : null,
+      typeof row.admin_note === "string" && row.admin_note ? row.admin_note : null,
   };
 }
 
-function makeDeterministicUserId(prefix: string, seed: string): string {
+export function makeDeterministicUserId(prefix: string, seed: string): string {
   const hash = crypto
     .createHash("sha256")
     .update(`roozchin_uid_v1:${prefix}:${seed}`, "utf8")
@@ -870,302 +723,157 @@ export async function resolveOrCreatePhoneUser(params: {
   const phoneHash = hashPhoneAccountId(normalizedMobile);
   const masked = maskPhoneNumber(normalizedMobile);
 
-  const phoneSnap = await fsGetDoc(`phone_accounts/${phoneHash}`);
+  const phoneRes = await pgQuery(
+    "SELECT * FROM phone_accounts WHERE phone_hash = $1 LIMIT 1",
+    [phoneHash]
+  );
+  const phoneRow = phoneRes.rows[0] ?? null;
   const existingLinkedUid =
-    typeof phoneSnap?.data.linkedUid === "string" &&
-    isValidDocId(phoneSnap.data.linkedUid)
-      ? phoneSnap.data.linkedUid
+    typeof phoneRow?.linked_uid === "string" && isValidDocId(phoneRow.linked_uid)
+      ? phoneRow.linked_uid
       : null;
 
   let resolvedUserId: string | null = null;
-  let existingUserSnap: { id: string; data: Record<string, unknown> } | null = null;
+  let existingUserRow: Record<string, unknown> | null = null;
 
   if (existingLinkedUid) {
-    existingUserSnap = await fsGetDoc(`users/${existingLinkedUid}`);
-    if (existingUserSnap) resolvedUserId = existingLinkedUid;
-  }
-
-  if (!resolvedUserId) {
-    const byPhone = await fsFindUsersByField("phoneNumber", normalizedMobile, 2);
-    if (byPhone.length > 0) {
-      existingUserSnap = byPhone[0];
-      resolvedUserId = byPhone[0].id;
+    const uRes = await pgQuery(
+      "SELECT * FROM users WHERE user_id = $1 LIMIT 1",
+      [existingLinkedUid]
+    );
+    if (uRes.rows[0]) {
+      existingUserRow = uRes.rows[0];
+      resolvedUserId = existingLinkedUid;
     }
   }
 
-  if (
-    !resolvedUserId &&
-    existingSessionUid &&
-    isValidDocId(existingSessionUid)
-  ) {
-    const callerSnap = await fsGetDoc(`users/${existingSessionUid}`);
-    if (callerSnap) {
-      existingUserSnap = callerSnap;
-      resolvedUserId = callerSnap.id;
+  if (!resolvedUserId) {
+    const byPhone = await pgQuery(
+      "SELECT * FROM users WHERE phone_number = $1 LIMIT 1",
+      [normalizedMobile]
+    );
+    if (byPhone.rows[0]) {
+      existingUserRow = byPhone.rows[0];
+      resolvedUserId = String(byPhone.rows[0].user_id);
+    }
+  }
+
+  if (!resolvedUserId && existingSessionUid && isValidDocId(existingSessionUid)) {
+    const callerRes = await pgQuery(
+      "SELECT * FROM users WHERE user_id = $1 LIMIT 1",
+      [existingSessionUid]
+    );
+    if (callerRes.rows[0]) {
+      existingUserRow = callerRes.rows[0];
+      resolvedUserId = String(callerRes.rows[0].user_id);
     }
   }
 
   if (!resolvedUserId) {
     const candidateUid = makeDeterministicUserId("usr_ph", normalizedMobile);
-    const candidateSnap = await fsGetDoc(`users/${candidateUid}`);
-    if (candidateSnap) {
-      existingUserSnap = candidateSnap;
+    const candidateRes = await pgQuery(
+      "SELECT * FROM users WHERE user_id = $1 LIMIT 1",
+      [candidateUid]
+    );
+    if (candidateRes.rows[0]) {
+      existingUserRow = candidateRes.rows[0];
     }
     resolvedUserId = candidateUid;
   }
 
-  if (existingUserSnap?.data.accountStatus === "SUSPENDED") {
+  if (existingUserRow?.account_status === "SUSPENDED") {
     throw new SuspendedAccountError(
-      typeof existingUserSnap.data.adminNote === "string"
-        ? existingUserSnap.data.adminNote
+      typeof existingUserRow.admin_note === "string"
+        ? existingUserRow.admin_note
         : null
     );
   }
 
-  const nowTs = fsTimestamp();
-  const isNewAccount = !existingUserSnap && !phoneSnap;
+  const isNewAccount = !existingUserRow && !phoneRow;
 
   const mergedPrefs = sanitizeProfilePrefs(
     {
       ...prefs,
       displayName:
         prefs?.displayName ||
-        (typeof phoneSnap?.data.displayName === "string"
-          ? phoneSnap.data.displayName
-          : ""),
+        (typeof phoneRow?.display_name === "string" ? phoneRow.display_name : ""),
       roleTitle:
         prefs?.roleTitle ||
-        (typeof phoneSnap?.data.roleTitle === "string"
-          ? phoneSnap.data.roleTitle
-          : undefined),
+        (typeof phoneRow?.role_title === "string" ? phoneRow.role_title : undefined),
       bio:
         prefs?.bio ||
-        (typeof phoneSnap?.data.bio === "string" ? phoneSnap.data.bio : undefined),
+        (typeof phoneRow?.bio === "string" ? phoneRow.bio : undefined),
     },
-    existingUserSnap?.data
+    existingUserRow
   );
 
   const existingEmail =
-    typeof existingUserSnap?.data.email === "string"
-      ? existingUserSnap.data.email
-      : typeof phoneSnap?.data.linkedEmail === "string"
-        ? phoneSnap.data.linkedEmail
+    typeof existingUserRow?.email === "string"
+      ? existingUserRow.email
+      : typeof phoneRow?.linked_email === "string"
+        ? phoneRow.linked_email
         : null;
 
-  if (existingUserSnap) {
-    await fsPatchDoc(
-      `users/${resolvedUserId}`,
-      {
-        phoneNumber: normalizedMobile,
-        lastActiveAt: nowTs,
-        updatedAt: nowTs,
-      },
-      ["phoneNumber", "lastActiveAt", "updatedAt"]
+  if (existingUserRow) {
+    await pgQuery(
+      "UPDATE users SET phone_number = $1, last_active_at = NOW(), updated_at = NOW() WHERE user_id = $2",
+      [normalizedMobile, resolvedUserId]
     );
-    existingUserSnap.data.phoneNumber = normalizedMobile;
+    existingUserRow.phone_number = normalizedMobile;
   } else {
-    const userPayload: Record<string, unknown> = {
-      userId: resolvedUserId,
-      displayName: mergedPrefs.displayName,
-      email: existingEmail,
-      phoneNumber: normalizedMobile,
-      roleTitle: mergedPrefs.roleTitle,
-      bio: mergedPrefs.bio,
-      avatarColorIndex: mergedPrefs.avatarColorIndex,
-      language: mergedPrefs.language,
-      themeMode: mergedPrefs.themeMode,
-      accentPalette: mergedPrefs.accentPalette,
-      accountStatus: "ACTIVE",
-      sessionCount: 1,
-      lastActiveAt: nowTs,
-      createdAt: nowTs,
-      updatedAt: nowTs,
-    };
-    await fsSetDoc(`users/${resolvedUserId}`, userPayload);
-    existingUserSnap = { id: resolvedUserId, data: userPayload };
-  }
-
-  // Keep /phone_accounts/{phoneHash} in sync as well
-  const prevLoginCount = Number(phoneSnap?.data.loginCount ?? 0);
-  if (phoneSnap) {
-    await fsPatchDoc(
-      `phone_accounts/${phoneHash}`,
-      {
-        phoneMasked: masked,
-        linkedUid: resolvedUserId,
-        ...(existingEmail ? { linkedEmail: existingEmail } : {}),
-        loginCount: Math.max(1, prevLoginCount + 1),
-        lastLoginAt: nowTs,
-        updatedAt: nowTs,
-      },
+    const inserted = await pgQuery(
+      `INSERT INTO users (
+         user_id, display_name, email, phone_number, role_title, bio,
+         avatar_color_index, language, theme_mode, accent_palette,
+         account_status, session_count, last_active_at, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ACTIVE',1,NOW(),NOW(),NOW())
+       RETURNING *`,
       [
-        "phoneMasked",
-        "linkedUid",
-        ...(existingEmail ? ["linkedEmail"] : []),
-        "loginCount",
-        "lastLoginAt",
-        "updatedAt",
+        resolvedUserId,
+        mergedPrefs.displayName,
+        existingEmail,
+        normalizedMobile,
+        mergedPrefs.roleTitle,
+        mergedPrefs.bio,
+        mergedPrefs.avatarColorIndex,
+        mergedPrefs.language,
+        mergedPrefs.themeMode,
+        mergedPrefs.accentPalette,
       ]
     );
-  } else {
-    await fsSetDoc(`phone_accounts/${phoneHash}`, {
+    existingUserRow = inserted.rows[0];
+  }
+
+  await pgQuery(
+    `INSERT INTO phone_accounts (
+       phone_hash, phone_masked, display_name, role_title, bio,
+       avatar_color_index, language, theme_mode, accent_palette,
+       linked_uid, linked_email, login_count, last_login_at, created_at, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,NOW(),NOW(),NOW())
+     ON CONFLICT (phone_hash) DO UPDATE SET
+       phone_masked = EXCLUDED.phone_masked,
+       linked_uid = EXCLUDED.linked_uid,
+       linked_email = COALESCE(EXCLUDED.linked_email, phone_accounts.linked_email),
+       login_count = phone_accounts.login_count + 1,
+       last_login_at = NOW(),
+       updated_at = NOW()`,
+    [
       phoneHash,
-      phoneMasked: masked,
-      displayName: mergedPrefs.displayName,
-      roleTitle: mergedPrefs.roleTitle,
-      bio: mergedPrefs.bio,
-      avatarColorIndex: mergedPrefs.avatarColorIndex,
-      language: mergedPrefs.language,
-      themeMode: mergedPrefs.themeMode,
-      accentPalette: mergedPrefs.accentPalette,
-      linkedUid: resolvedUserId,
-      linkedEmail: existingEmail,
-      loginCount: 1,
-      lastLoginAt: nowTs,
-      createdAt: nowTs,
-      updatedAt: nowTs,
-    });
-  }
-
-  return {
-    isNewAccount,
-    user: mapUserDocToPublicDto(resolvedUserId, "PHONE", existingUserSnap.data),
-  };
-}
-
-export async function resolveOrCreateGoogleUser(params: {
-  googleIdentity: VerifiedGoogleIdentity;
-  prefs?: IncomingProfilePrefs;
-  existingSessionUid?: string | null;
-}): Promise<{ isNewAccount: boolean; user: PublicUserDto }> {
-  const { googleIdentity, prefs, existingSessionUid } = params;
-  const googleCredId = hashGoogleCredId(googleIdentity.sub);
-  const credSnap = await fsGetDoc(`auth_credentials/${googleCredId}`);
-
-  let resolvedUserId: string | null =
-    typeof credSnap?.data.userId === "string" && isValidDocId(credSnap.data.userId)
-      ? credSnap.data.userId
-      : null;
-
-  let existingUserSnap: { id: string; data: Record<string, unknown> } | null = null;
-
-  if (resolvedUserId) {
-    existingUserSnap = await fsGetDoc(`users/${resolvedUserId}`);
-    if (!existingUserSnap) resolvedUserId = null;
-  }
-
-  if (!resolvedUserId) {
-    const byEmail = await fsFindUsersByField("email", googleIdentity.email, 2);
-    if (byEmail.length > 0) {
-      existingUserSnap = byEmail[0];
-      resolvedUserId = byEmail[0].id;
-    }
-  }
-
-  // Support linking Google to an already authenticated Phone/Email session
-  if (!resolvedUserId && existingSessionUid && isValidDocId(existingSessionUid)) {
-    const callerSnap = await fsGetDoc(`users/${existingSessionUid}`);
-    if (callerSnap) {
-      existingUserSnap = callerSnap;
-      resolvedUserId = callerSnap.id;
-    }
-  }
-
-  if (!resolvedUserId) {
-    const candidateUid = makeDeterministicUserId("usr_gg", googleIdentity.sub);
-    const candidateSnap = await fsGetDoc(`users/${candidateUid}`);
-    if (candidateSnap) existingUserSnap = candidateSnap;
-    resolvedUserId = candidateUid;
-  }
-
-  if (existingUserSnap?.data.accountStatus === "SUSPENDED") {
-    throw new SuspendedAccountError(
-      typeof existingUserSnap.data.adminNote === "string"
-        ? existingUserSnap.data.adminNote
-        : null
-    );
-  }
-
-  const nowTs = fsTimestamp();
-  const isNewAccount = !existingUserSnap;
-
-  const mergedPrefs = sanitizeProfilePrefs(
-    {
-      ...prefs,
-      displayName: prefs?.displayName || googleIdentity.name,
-    },
-    existingUserSnap?.data
+      masked,
+      mergedPrefs.displayName,
+      mergedPrefs.roleTitle,
+      mergedPrefs.bio,
+      mergedPrefs.avatarColorIndex,
+      mergedPrefs.language,
+      mergedPrefs.themeMode,
+      mergedPrefs.accentPalette,
+      resolvedUserId,
+      existingEmail,
+    ]
   );
 
-  if (existingUserSnap) {
-    const updateData: Record<string, unknown> = {
-      email: googleIdentity.email,
-      lastActiveAt: nowTs,
-      updatedAt: nowTs,
-    };
-    const updateFields = ["email", "lastActiveAt", "updatedAt"];
-    if (
-      (!existingUserSnap.data.displayName ||
-        existingUserSnap.data.displayName === "کاربر روزچین") &&
-      googleIdentity.name
-    ) {
-      updateData.displayName = googleIdentity.name;
-      existingUserSnap.data.displayName = googleIdentity.name;
-      updateFields.push("displayName");
-    }
-    existingUserSnap.data.email = googleIdentity.email;
-    await fsPatchDoc(`users/${resolvedUserId}`, updateData, updateFields);
-  } else {
-    const userPayload: Record<string, unknown> = {
-      userId: resolvedUserId,
-      displayName: mergedPrefs.displayName,
-      email: googleIdentity.email,
-      phoneNumber: null,
-      roleTitle: mergedPrefs.roleTitle,
-      bio: mergedPrefs.bio,
-      avatarColorIndex: mergedPrefs.avatarColorIndex,
-      language: mergedPrefs.language,
-      themeMode: mergedPrefs.themeMode,
-      accentPalette: mergedPrefs.accentPalette,
-      accountStatus: "ACTIVE",
-      sessionCount: 1,
-      lastActiveAt: nowTs,
-      createdAt: nowTs,
-      updatedAt: nowTs,
-    };
-    await fsSetDoc(`users/${resolvedUserId}`, userPayload);
-    existingUserSnap = { id: resolvedUserId, data: userPayload };
-  }
-
-  await fsSetDoc(`auth_credentials/${googleCredId}`, {
-    credId: googleCredId,
-    provider: "GOOGLE",
-    userId: resolvedUserId,
-    email: googleIdentity.email,
-    googleSub: googleIdentity.sub,
-    updatedAt: nowTs,
-    createdAt: credSnap?.data.createdAt ?? nowTs,
-  });
-
-  // If user also has a phoneNumber, link email in /phone_accounts as well
-  const linkedPhone =
-    typeof existingUserSnap.data.phoneNumber === "string"
-      ? normalizeIranMobile(existingUserSnap.data.phoneNumber)
-      : null;
-  if (linkedPhone) {
-    const pHash = hashPhoneAccountId(linkedPhone);
-    const pSnap = await fsGetDoc(`phone_accounts/${pHash}`).catch(() => null);
-    if (pSnap) {
-      await fsPatchDoc(
-        `phone_accounts/${pHash}`,
-        { linkedUid: resolvedUserId, linkedEmail: googleIdentity.email, updatedAt: nowTs },
-        ["linkedUid", "linkedEmail", "updatedAt"]
-      ).catch(() => undefined);
-    }
-  }
-
   return {
     isNewAccount,
-    user: mapUserDocToPublicDto(resolvedUserId, "GOOGLE", existingUserSnap.data),
+    user: mapUserRowToPublicDto(resolvedUserId, "PHONE", existingUserRow),
   };
 }

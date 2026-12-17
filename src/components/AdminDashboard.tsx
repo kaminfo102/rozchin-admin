@@ -1,56 +1,39 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { User, onAuthStateChanged, signInWithPopup, signOut } from "firebase/auth";
 import {
   AlertTriangle,
   Bell,
   CheckCircle2,
   Image as ImageIcon,
+  KeyRound,
   LayoutDashboard,
   Lock,
   LogIn,
   LogOut,
+  Phone,
   RefreshCw,
   RotateCcw,
   Save,
   Settings,
-  ShieldAlert,
   ShieldCheck,
+  UserPlus,
   Users,
 } from "lucide-react";
 import {
-  ADMIN_EMAIL,
-  FIRESTORE_DATABASE_ID,
-  PROJECT_ID,
-  auth,
-  db,
-  googleProvider,
-  isFirebaseConfigured,
-} from "@/lib/firebase";
-import {
   DEFAULT_REMOTE_CONFIG,
   RemoteAppConfig,
-  saveRemoteConfig,
-  subscribeRemoteConfig,
   validateRemoteConfig,
 } from "@/lib/remoteConfig";
 import {
   AdminAllowlistEntry,
   AdminAuditLogItem,
+  AdminRole,
   AdminVaultData,
   BroadcastNotificationItem,
   DEFAULT_ADMIN_VAULT,
   ManagedUserRecord,
   PromoBannerItem,
-  logAdminAction,
-  subscribeAdminAllowlist,
-  subscribeAdminAuditLogs,
-  subscribeAdminVault,
-  subscribeBroadcastNotifications,
-  subscribeManagedUsers,
-  subscribeMyAdminAllowlist,
-  subscribePromoBanners,
 } from "@/lib/adminModules";
 import OverviewTab, { DashboardTabId } from "./tabs/OverviewTab";
 import UsersTab from "./tabs/UsersTab";
@@ -58,6 +41,20 @@ import NotificationsTab from "./tabs/NotificationsTab";
 import BannersTab from "./tabs/BannersTab";
 import SettingsTab from "./tabs/SettingsTab";
 import SecurityTab from "./tabs/SecurityTab";
+
+interface AdminPrincipalInfo {
+  email: string;
+  role: AdminRole;
+  label: string;
+  phoneNumber: string;
+}
+
+interface BootstrapState {
+  postgresConfigured: boolean;
+  needsSetup: boolean;
+  envAdminConfigured: boolean;
+  adminEmailHint: string | null;
+}
 
 const TABS: Array<{ id: DashboardTabId; label: string; icon: React.ReactNode }> = [
   { id: "overview", label: "نمای کلی", icon: <LayoutDashboard className="h-4 w-4" /> },
@@ -69,19 +66,43 @@ const TABS: Array<{ id: DashboardTabId; label: string; icon: React.ReactNode }> 
 ];
 
 export default function AdminDashboard() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [bootState, setBootState] = useState<BootstrapState | null>(null);
+  const [bootReady, setBootReady] = useState(false);
+
+  // Admin JWT & Principal stay strictly in React memory (never persisted in localStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [principal, setPrincipal] = useState<AdminPrincipalInfo | null>(null);
+
   const [authBusy, setAuthBusy] = useState(false);
-  const [allowlistChecked, setAllowlistChecked] = useState(false);
-  const [myAllowlistEntry, setMyAllowlistEntry] = useState<AdminAllowlistEntry | null>(null);
+  const [loginMode, setLoginMode] = useState<"password" | "otp">("password");
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+
+  // OTP state for Admin Login / Unlock
+  const [otpMobile, setOtpMobile] = useState("");
+  const [otpCode, setOtpCode] = useState("");
+  const [otpChallenge, setOtpChallenge] = useState<{
+    verificationId: string;
+    challengeToken: string;
+    maskedPhone: string;
+  } | null>(null);
+
+  // First-Run Setup Form
+  const [setupEmail, setSetupEmail] = useState("");
+  const [setupLabel, setSetupLabel] = useState("مدیر ارشد روزچین");
+  const [setupPhone, setSetupPhone] = useState("");
+  const [setupPassword, setSetupPassword] = useState("");
+  const [setupPasswordConfirm, setSetupPasswordConfirm] = useState("");
 
   const [activeTab, setActiveTab] = useState<DashboardTabId>("overview");
   const [sessionLocked, setSessionLocked] = useState(false);
+  const [unlockPassword, setUnlockPassword] = useState("");
 
   const [config, setConfig] = useState<RemoteAppConfig>(DEFAULT_REMOTE_CONFIG);
   const [remoteExists, setRemoteExists] = useState<boolean | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [vault, setVault] = useState<AdminVaultData>(DEFAULT_ADMIN_VAULT);
   const [vaultExists, setVaultExists] = useState<boolean | null>(null);
@@ -102,52 +123,6 @@ export default function AdminDashboard() {
     setStatusMsg({ type, text });
   }, []);
 
-  useEffect(() => {
-    if (!auth) {
-      setAuthReady(true);
-      return;
-    }
-    return onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
-      setAllowlistChecked(false);
-      setMyAllowlistEntry(null);
-      setSessionLocked(false);
-    });
-  }, []);
-
-  const isSuperAdmin =
-    Boolean(user?.emailVerified) &&
-    user?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
-
-  // Check co-admin allowlist when user is verified but not super-admin
-  useEffect(() => {
-    if (!db || !user?.email || !user.emailVerified) {
-      setAllowlistChecked(true);
-      return;
-    }
-    if (isSuperAdmin) {
-      setAllowlistChecked(true);
-      return;
-    }
-    return subscribeMyAdminAllowlist(
-      db,
-      user.email,
-      (entry) => {
-        setMyAllowlistEntry(entry);
-        setAllowlistChecked(true);
-      },
-      () => {
-        setMyAllowlistEntry(null);
-        setAllowlistChecked(true);
-      }
-    );
-  }, [user, isSuperAdmin]);
-
-  const isAuthorizedAdmin =
-    Boolean(user?.emailVerified) &&
-    (isSuperAdmin || Boolean(myAllowlistEntry?.active));
-
   const dirtyRef = useRef(dirty);
   const vaultDirtyRef = useRef(vaultDirty);
   useEffect(() => {
@@ -157,89 +132,110 @@ export default function AdminDashboard() {
     vaultDirtyRef.current = vaultDirty;
   }, [vaultDirty]);
 
-  // Subscribe to all live admin data streams once authorized
-  useEffect(() => {
-    if (!db || !isAuthorizedAdmin) return;
-    const unsubs: Array<() => void> = [];
-
-    unsubs.push(
-      subscribeRemoteConfig(
-        db,
-        (latest, exists) => {
-          setRemoteExists(exists);
-          if (!dirtyRef.current) {
-            setConfig(latest);
-          }
-        },
-        (err) => notify("error", `خطا در تنظیمات زنده: ${err.message}`)
-      )
-    );
-
-    unsubs.push(
-      subscribeAdminVault(
-        db,
-        (latestVault, exists) => {
-          setVaultExists(exists);
-          if (!vaultDirtyRef.current) {
-            setVault(latestVault);
-          }
-        },
-        (err) => notify("error", `خطا در خواندن Vault: ${err.message}`)
-      )
-    );
-
-    unsubs.push(
-      subscribeManagedUsers(
-        db,
-        (list) => setUsers(list),
-        (err) => notify("error", `خطا در دریافت کاربران: ${err.message}`)
-      )
-    );
-
-    unsubs.push(
-      subscribeBroadcastNotifications(
-        db,
-        (list) => setBroadcasts(list),
-        (err) => notify("error", `خطا در دریافت اعلان‌های عمومی: ${err.message}`)
-      )
-    );
-
-    unsubs.push(
-      subscribePromoBanners(
-        db,
-        (list) => setBanners(list),
-        (err) => notify("error", `خطا در دریافت بنرها: ${err.message}`)
-      )
-    );
-
-    unsubs.push(
-      subscribeAdminAuditLogs(
-        db,
-        (list) => setAuditLogs(list),
-        (err) => notify("error", `خطا در دریافت گزارش‌های امنیتی: ${err.message}`)
-      )
-    );
-
-    if (isSuperAdmin) {
-      unsubs.push(
-        subscribeAdminAllowlist(
-          db,
-          (list) => setAllowlist(list),
-          (err) => notify("error", `خطا در لیست مدیران: ${err.message}`)
-        )
-      );
+  // Initial bootstrap status check
+  const loadBootstrapStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/admin/auth/status", { cache: "no-store" });
+      const data = (await res.json()) as BootstrapState & { ok?: boolean };
+      setBootState({
+        postgresConfigured: Boolean(data.postgresConfigured),
+        needsSetup: Boolean(data.needsSetup),
+        envAdminConfigured: Boolean(data.envAdminConfigured),
+        adminEmailHint: data.adminEmailHint ?? null,
+      });
+      if (data.adminEmailHint) {
+        setLoginEmail((prev) => prev || data.adminEmailHint || "");
+      }
+    } catch {
+      setBootState({
+        postgresConfigured: false,
+        needsSetup: false,
+        envAdminConfigured: false,
+        adminEmailHint: null,
+      });
+    } finally {
+      setBootReady(true);
     }
+  }, []);
 
-    return () => {
-      unsubs.forEach((u) => u());
-    };
-  }, [isAuthorizedAdmin, isSuperAdmin, notify]);
+  useEffect(() => {
+    loadBootstrapStatus();
+  }, [loadBootstrapStatus]);
+
+  const fetchDashboard = useCallback(async () => {
+    if (!adminToken) return;
+    setRefreshing(true);
+    try {
+      const res = await fetch("/api/admin/dashboard", {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        cache: "no-store",
+      });
+      if (res.status === 401 || res.status === 403) {
+        setAdminToken(null);
+        setPrincipal(null);
+        setSessionLocked(false);
+        notify("error", "اعتبار نشست مدیریت به پایان رسید؛ لطفاً دوباره وارد شوید.");
+        return;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        admin?: AdminPrincipalInfo;
+        config?: RemoteAppConfig;
+        configExists?: boolean;
+        vault?: AdminVaultData;
+        vaultExists?: boolean;
+        users?: ManagedUserRecord[];
+        broadcasts?: BroadcastNotificationItem[];
+        banners?: PromoBannerItem[];
+        auditLogs?: AdminAuditLogItem[];
+        allowlist?: AdminAllowlistEntry[];
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "خطا در دریافت اطلاعات پنل.");
+      }
+      if (data.admin) setPrincipal(data.admin);
+      setRemoteExists(Boolean(data.configExists));
+      if (data.config && !dirtyRef.current) {
+        setConfig(data.config);
+      }
+      setVaultExists(Boolean(data.vaultExists));
+      if (data.vault && !vaultDirtyRef.current) {
+        setVault(data.vault);
+      }
+      setUsers(data.users ?? []);
+      setBroadcasts(data.broadcasts ?? []);
+      setBanners(data.banners ?? []);
+      setAuditLogs(data.auditLogs ?? []);
+      setAllowlist(data.allowlist ?? []);
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error ? err.message : "خطا در بارگذاری اطلاعات پنل."
+      );
+    } finally {
+      setRefreshing(false);
+    }
+  }, [adminToken, notify]);
+
+  // Initial fetch & 30s background poll while authorized
+  useEffect(() => {
+    if (!adminToken) return;
+    fetchDashboard();
+    const id = setInterval(() => {
+      if (!sessionLocked) {
+        fetchDashboard();
+      }
+    }, 30_000);
+    return () => clearInterval(id);
+  }, [adminToken, sessionLocked, fetchDashboard]);
 
   // Idle Auto-Lock Timer
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!isAuthorizedAdmin || sessionLocked) return;
-    const timeoutMs = Math.max(5, Math.min(120, vault.sessionTimeoutMinutes || 30)) * 60_000;
+    if (!adminToken || !principal || sessionLocked) return;
+    const timeoutMs =
+      Math.max(5, Math.min(120, vault.sessionTimeoutMinutes || 30)) * 60_000;
 
     const resetIdleTimer = () => {
       if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
@@ -249,70 +245,215 @@ export default function AdminDashboard() {
     };
 
     const events = ["mousemove", "keydown", "mousedown", "touchstart"];
-    events.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
+    events.forEach((ev) =>
+      window.addEventListener(ev, resetIdleTimer, { passive: true })
+    );
     resetIdleTimer();
 
     return () => {
       if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
       events.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
     };
-  }, [isAuthorizedAdmin, sessionLocked, vault.sessionTimeoutMinutes]);
+  }, [adminToken, principal, sessionLocked, vault.sessionTimeoutMinutes]);
 
-  async function handleGoogleLogin() {
-    if (!auth) return;
+  async function handleFirstRunSetup(e: React.FormEvent) {
+    e.preventDefault();
+    if (setupPassword !== setupPasswordConfirm) {
+      notify("error", "رمز عبور و تکرار آن مطابقت ندارند.");
+      return;
+    }
     setAuthBusy(true);
     setStatusMsg(null);
     try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      const code =
-        typeof err === "object" && err !== null && "code" in err
-          ? String((err as { code?: unknown }).code ?? "")
-          : "";
-      let message =
-        err instanceof Error
-          ? `ورود با گوگل ناموفق بود: ${err.message}`
-          : "ورود با گوگل ناموفق بود.";
-      if (code === "auth/unauthorized-domain") {
-        message =
-          "این دامنه در Firebase Console مجاز نشده است. در Authentication -> Settings -> Authorized domains دامنه localhost یا دامنه سایت را اضافه کنید.";
-      } else if (code === "auth/popup-blocked") {
-        message =
-          "مرورگر پنجره ورود گوگل را مسدود کرد (Popup Blocked). اجازه باز شدن پنجره پاپ‌آپ را بدهید.";
-      } else if (code === "auth/popup-closed-by-user") {
-        message = "پنجره ورود گوگل بسته شد. دوباره تلاش کنید.";
+      const res = await fetch("/api/admin/auth/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: setupEmail.trim(),
+          label: setupLabel.trim(),
+          phoneNumber: setupPhone.trim(),
+          password: setupPassword,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        accessToken?: string;
+        admin?: AdminPrincipalInfo;
+        message?: string;
+      };
+      if (!res.ok || !data.ok || !data.accessToken || !data.admin) {
+        throw new Error(data.message || "ثبت حساب مدیر ارشد ناموفق بود.");
       }
-      notify("error", message);
+      setAdminToken(data.accessToken);
+      setPrincipal(data.admin);
+      setSetupPassword("");
+      setSetupPasswordConfirm("");
+      await loadBootstrapStatus();
+      notify("success", "حساب مدیر ارشد با موفقیت ساخته شد و وارد پنل شدید.");
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error ? err.message : "خطا در راه‌اندازی اولیه پنل."
+      );
     } finally {
       setAuthBusy(false);
     }
   }
 
-  async function handleReverifyUnlock() {
-    if (!auth) return;
+  async function handlePasswordLogin(e: React.FormEvent) {
+    e.preventDefault();
     setAuthBusy(true);
+    setStatusMsg(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const res = await fetch("/api/admin/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "password",
+          email: loginEmail.trim(),
+          password: loginPassword,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        accessToken?: string;
+        admin?: AdminPrincipalInfo;
+        message?: string;
+      };
+      if (!res.ok || !data.ok || !data.accessToken || !data.admin) {
+        throw new Error(data.message || "ایمیل یا رمز عبور مدیریت نادرست است.");
+      }
+      setAdminToken(data.accessToken);
+      setPrincipal(data.admin);
+      setLoginPassword("");
       setSessionLocked(false);
-    } catch {
-      notify("error", "احراز هویت مجدد برای باز کردن قفل نشست ناموفق بود.");
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "ورود به پنل ناموفق بود.");
     } finally {
       setAuthBusy(false);
     }
   }
 
-  async function handleLogout() {
-    if (!auth) return;
+  async function handleSendAdminOtp() {
     setAuthBusy(true);
+    setStatusMsg(null);
     try {
-      await signOut(auth);
-      setDirty(false);
-      setVaultDirty(false);
-      setStatusMsg(null);
-      setSessionLocked(false);
+      const res = await fetch("/api/admin/auth/otp/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mobile: otpMobile.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        verificationId?: string;
+        challengeToken?: string;
+        maskedPhone?: string;
+        message?: string;
+      };
+      if (!res.ok || !data.ok || !data.verificationId || !data.challengeToken) {
+        throw new Error(data.message || "ارسال پیامک تایید انجام نشد.");
+      }
+      setOtpChallenge({
+        verificationId: data.verificationId,
+        challengeToken: data.challengeToken,
+        maskedPhone: data.maskedPhone || otpMobile.trim(),
+      });
+      notify("success", `کد یکبار مصرف به ${data.maskedPhone || otpMobile} ارسال شد.`);
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error ? err.message : "ارسال کد پیامکی ناموفق بود."
+      );
     } finally {
       setAuthBusy(false);
     }
+  }
+
+  async function handleVerifyAdminOtp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!otpChallenge) return;
+    setAuthBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await fetch("/api/admin/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "otp",
+          mobile: otpMobile.trim(),
+          code: otpCode.trim(),
+          verificationId: otpChallenge.verificationId,
+          challengeToken: otpChallenge.challengeToken,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        accessToken?: string;
+        admin?: AdminPrincipalInfo;
+        message?: string;
+      };
+      if (!res.ok || !data.ok || !data.accessToken || !data.admin) {
+        throw new Error(data.message || "کد واردشده نامعتبر است.");
+      }
+      setAdminToken(data.accessToken);
+      setPrincipal(data.admin);
+      setOtpCode("");
+      setOtpChallenge(null);
+      setSessionLocked(false);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "ورود پیامکی ناموفق بود.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleUnlockWithPassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!principal) return;
+    setAuthBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await fetch("/api/admin/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "password",
+          email: principal.email,
+          password: unlockPassword,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        accessToken?: string;
+        admin?: AdminPrincipalInfo;
+        message?: string;
+      };
+      if (!res.ok || !data.ok || !data.accessToken) {
+        throw new Error(data.message || "رمز عبور برای بازگشایی قفل نادرست است.");
+      }
+      setAdminToken(data.accessToken);
+      setUnlockPassword("");
+      setSessionLocked(false);
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error ? err.message : "بازگشایی قفل نشست ناموفق بود."
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function handleLogout() {
+    setAdminToken(null);
+    setPrincipal(null);
+    setDirty(false);
+    setVaultDirty(false);
+    setStatusMsg(null);
+    setSessionLocked(false);
+    setOtpChallenge(null);
+    setOtpCode("");
+    setUnlockPassword("");
   }
 
   function updateConfigField<K extends keyof RemoteAppConfig>(
@@ -334,7 +475,7 @@ export default function AdminDashboard() {
   }
 
   async function handleSaveRemoteConfig() {
-    if (!db || !user?.email) return;
+    if (!adminToken) return;
     const validationErr = validateRemoteConfig(config);
     if (validationErr) {
       notify("error", validationErr);
@@ -343,17 +484,27 @@ export default function AdminDashboard() {
     setSaving(true);
     setStatusMsg(null);
     try {
-      await saveRemoteConfig(db, config, user.email);
-      await logAdminAction(
-        db,
-        user.email,
-        "UPDATE_REMOTE_CONFIG",
-        "app_config/settings",
-        `تنظیمات عمومی اپ بروزرسانی شد (OTP=${config.phoneOtpEnabled}, MinVer=${config.minVersionCode}, Maint=${config.maintenanceMode}).`,
-        config.maintenanceMode || config.forceUpdateEnabled ? "WARNING" : "INFO"
-      );
+      const res = await fetch("/api/admin/config", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ type: "config", config }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "ذخیره تنظیمات با خطا مواجه شد.");
+      }
       setDirty(false);
-      notify("success", "تنظیمات با موفقیت ذخیره شد و هم‌اکنون در اپلیکیشن روزچین اعمال می‌شود.");
+      await fetchDashboard();
+      notify(
+        "success",
+        "تنظیمات با موفقیت ذخیره شد و در اپلیکیشن روزچین اعمال می‌شود."
+      );
     } catch (err) {
       notify(
         "error",
@@ -376,55 +527,109 @@ export default function AdminDashboard() {
     setStatusMsg(null);
   }
 
-  if (!isFirebaseConfigured) {
+  if (!bootReady || !bootState) {
+    return (
+      <main className="flex min-h-screen items-center justify-center p-6">
+        <div className="flex items-center gap-3 rounded-2xl bg-white px-6 py-4 shadow-sm dark:bg-slate-900">
+          <RefreshCw className="h-5 w-5 animate-spin text-emerald-600" />
+          <span className="text-sm font-medium">در حال بررسی اتصال دیتابیس و وضعیت پنل...</span>
+        </div>
+      </main>
+    );
+  }
+
+  if (!bootState.postgresConfigured) {
     return (
       <main className="mx-auto flex min-h-screen max-w-3xl items-center justify-center p-6">
         <div className="w-full rounded-3xl border border-amber-300/70 bg-white p-8 shadow-sm dark:border-amber-800 dark:bg-slate-900">
           <div className="flex items-center gap-3 text-amber-600 dark:text-amber-400">
             <AlertTriangle className="h-7 w-7 shrink-0" />
-            <h1 className="text-xl font-bold">تنظیم اتصال Firebase Web App لازم است</h1>
+            <h1 className="text-xl font-bold">تنظیم اتصال دیتابیس PostgreSQL لازم است</h1>
           </div>
           <p className="mt-4 text-sm leading-7 text-slate-600 dark:text-slate-300">
-            مقادیر اتصال پروژه <code className="font-mono">{PROJECT_ID}</code> را در{" "}
-            <code className="font-mono">admin-web/.env.local</code> بررسی کنید.
+            برای راه‌اندازی مستقل پنل مدیریت و اپلیکیشن (بدون نیاز به VPN)، متغیر محیطی{" "}
+            <code className="font-mono font-bold">DATABASE_URL</code> و{" "}
+            <code className="font-mono font-bold">AUTH_JWT_SECRET</code> را در تنظیمات سرور (Vercel Environment Variables یا{" "}
+            <code className="font-mono">admin-web/.env.local</code>) وارد کنید و سپس صفحه را بازآوری نمایید.
           </p>
-        </div>
-      </main>
-    );
-  }
-
-  if (!authReady || (user && !allowlistChecked)) {
-    return (
-      <main className="flex min-h-screen items-center justify-center p-6">
-        <div className="flex items-center gap-3 rounded-2xl bg-white px-6 py-4 shadow-sm dark:bg-slate-900">
-          <RefreshCw className="h-5 w-5 animate-spin text-emerald-600" />
-          <span className="text-sm font-medium">در حال بررسی مجوزهای امنیتی مدیریت...</span>
-        </div>
-      </main>
-    );
-  }
-
-  if (!user) {
-    return (
-      <main className="mx-auto flex min-h-screen max-w-md items-center justify-center p-6">
-        <div className="w-full rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
-            <ShieldCheck className="h-7 w-7" />
-          </div>
-          <h1 className="mt-4 text-2xl font-extrabold">مرکز فرماندهی و مدیریت روزچین</h1>
-          <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">
-            مدیریت sms.ir، کاربران و رفتار، ارسال اعلان‌های عمومی و اختصاصی، و کنترل کامل بنرهای تبلیغاتی
-          </p>
-
           <button
             type="button"
-            onClick={handleGoogleLogin}
-            disabled={authBusy}
-            className="mt-6 flex w-full items-center justify-center gap-2.5 rounded-2xl bg-emerald-600 px-5 py-3.5 text-sm font-bold text-white transition hover:bg-emerald-700 disabled:opacity-60"
+            onClick={loadBootstrapStatus}
+            className="mt-5 inline-flex items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white hover:bg-amber-700"
           >
-            <LogIn className="h-4 w-4" />
-            <span>{authBusy ? "در حال اتصال..." : "ورود امن با حساب جیمیل مدیر"}</span>
+            <RefreshCw className="h-4 w-4" />
+            بررسی مجدد اتصال
           </button>
+        </div>
+      </main>
+    );
+  }
+
+  if (bootState.needsSetup && (!adminToken || !principal)) {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-md items-center justify-center p-6">
+        <form
+          onSubmit={handleFirstRunSetup}
+          className="w-full rounded-3xl border border-emerald-200 bg-white p-8 shadow-sm dark:border-emerald-900 dark:bg-slate-900"
+        >
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+            <UserPlus className="h-7 w-7" />
+          </div>
+          <h1 className="mt-4 text-center text-xl font-extrabold">
+            راه‌اندازی اولیه مدیر ارشد روزچین
+          </h1>
+          <p className="mt-2 text-center text-xs leading-6 text-slate-500">
+            هنوز هیچ حساب مدیری ثبت نشده است. حساب مدیر ارشد اختصاصی خود را بسازید (بدون نیاز به جیمیل یا VPN).
+          </p>
+
+          <div className="mt-5 space-y-3">
+            <input
+              type="email"
+              required
+              dir="ltr"
+              placeholder="admin@roozchin.ir"
+              value={setupEmail}
+              onChange={(e) => setSetupEmail(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+            />
+            <input
+              type="text"
+              required
+              maxLength={80}
+              placeholder="نام مدیر ارشد"
+              value={setupLabel}
+              onChange={(e) => setSetupLabel(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+            />
+            <input
+              type="tel"
+              dir="ltr"
+              placeholder="موبایل برای ورود با پیامک (اختیاری: 0912...)"
+              value={setupPhone}
+              onChange={(e) => setSetupPhone(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              dir="ltr"
+              placeholder="رمز عبور قوی (حداقل ۸ کاراکتر)"
+              value={setupPassword}
+              onChange={(e) => setSetupPassword(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              dir="ltr"
+              placeholder="تکرار رمز عبور"
+              value={setupPasswordConfirm}
+              onChange={(e) => setSetupPasswordConfirm(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+            />
+          </div>
 
           {statusMsg && (
             <p className="mt-4 rounded-xl bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/60 dark:text-red-300">
@@ -432,34 +637,156 @@ export default function AdminDashboard() {
             </p>
           )}
 
-          <p className="mt-5 text-xs text-slate-400">
-            محافظت‌شده با Firebase Auth + قوانین Zero-Trust
-          </p>
-        </div>
+          <button
+            type="submit"
+            disabled={authBusy}
+            className="mt-5 flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+          >
+            <ShieldCheck className="h-4 w-4" />
+            {authBusy ? "در حال ثبت..." : "ایجاد حساب مدیر ارشد و ورود"}
+          </button>
+        </form>
       </main>
     );
   }
 
-  if (!isAuthorizedAdmin) {
+  if (!adminToken || !principal) {
     return (
       <main className="mx-auto flex min-h-screen max-w-md items-center justify-center p-6">
-        <div className="w-full rounded-3xl border border-red-200 bg-white p-8 text-center shadow-sm dark:border-red-900 dark:bg-slate-900">
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-red-100 text-red-600 dark:bg-red-950 dark:text-red-400">
-            <ShieldAlert className="h-7 w-7" />
+        <div className="w-full rounded-3xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+            <ShieldCheck className="h-7 w-7" />
           </div>
-          <h1 className="mt-4 text-xl font-bold">دسترسی غیرمجاز</h1>
-          <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-            حساب فعلی شما (<span className="font-mono text-xs">{user.email}</span>) در لیست مدیران تاییدشده نیست.
+          <h1 className="mt-4 text-center text-2xl font-extrabold">
+            مرکز فرماندهی و مدیریت روزچین
+          </h1>
+          <p className="mt-2 text-center text-xs leading-6 text-slate-500 dark:text-slate-400">
+            ورود مستقل و مستقیم بدون نیاز به VPN یا سرویس‌های خارجی
           </p>
-          <button
-            type="button"
-            onClick={handleLogout}
-            disabled={authBusy}
-            className="mt-6 inline-flex items-center gap-2 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-          >
-            <LogOut className="h-4 w-4" />
-            خروج و انتخاب حساب دیگر
-          </button>
+
+          {/* Login Method Selector */}
+          <div className="mt-5 grid grid-cols-2 gap-2 rounded-2xl bg-slate-100 p-1 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                setLoginMode("password");
+                setStatusMsg(null);
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition ${
+                loginMode === "password"
+                  ? "bg-white text-emerald-700 shadow-sm dark:bg-slate-900 dark:text-emerald-300"
+                  : "text-slate-600 dark:text-slate-300"
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              ایمیل و رمز عبور
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLoginMode("otp");
+                setStatusMsg(null);
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition ${
+                loginMode === "otp"
+                  ? "bg-white text-emerald-700 shadow-sm dark:bg-slate-900 dark:text-emerald-300"
+                  : "text-slate-600 dark:text-slate-300"
+              }`}
+            >
+              <Phone className="h-3.5 w-3.5" />
+              کد پیامکی مدیر
+            </button>
+          </div>
+
+          {loginMode === "password" ? (
+            <form onSubmit={handlePasswordLogin} className="mt-5 space-y-3">
+              <input
+                type="email"
+                required
+                dir="ltr"
+                placeholder="ایمیل مدیریت..."
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+              />
+              <input
+                type="password"
+                required
+                dir="ltr"
+                placeholder="رمز عبور مدیریت..."
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+              />
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3 text-sm font-bold text-white transition hover:bg-emerald-700 disabled:opacity-60"
+              >
+                <LogIn className="h-4 w-4" />
+                <span>{authBusy ? "در حال بررسی..." : "ورود به پنل مدیریت"}</span>
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleVerifyAdminOtp} className="mt-5 space-y-3">
+              <div className="flex gap-2">
+                <input
+                  type="tel"
+                  required
+                  dir="ltr"
+                  placeholder="09123456789"
+                  value={otpMobile}
+                  onChange={(e) => setOtpMobile(e.target.value)}
+                  className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={handleSendAdminOtp}
+                  disabled={authBusy || !otpMobile.trim()}
+                  className="shrink-0 rounded-xl bg-slate-900 px-3.5 py-2.5 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-emerald-600"
+                >
+                  ارسال کد
+                </button>
+              </div>
+              {otpChallenge && (
+                <>
+                  <input
+                    type="text"
+                    required
+                    dir="ltr"
+                    placeholder="کد تایید پیامک‌شده"
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-center font-mono text-base tracking-widest outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <button
+                    type="submit"
+                    disabled={authBusy || !otpCode.trim()}
+                    className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3 text-sm font-bold text-white transition hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    <LogIn className="h-4 w-4" />
+                    <span>{authBusy ? "در حال تایید..." : "تایید کد و ورود"}</span>
+                  </button>
+                </>
+              )}
+            </form>
+          )}
+
+          {statusMsg && (
+            <p
+              className={`mt-4 rounded-xl p-3 text-xs ${
+                statusMsg.type === "success"
+                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                  : "bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+              }`}
+            >
+              {statusMsg.text}
+            </p>
+          )}
+
+          <p className="mt-5 text-center text-[11px] text-slate-400">
+            محافظت‌شده با دیتابیس اختصاصی PostgreSQL و نشست امن JWT
+          </p>
         </div>
       </main>
     );
@@ -468,22 +795,38 @@ export default function AdminDashboard() {
   if (sessionLocked) {
     return (
       <main className="mx-auto flex min-h-screen max-w-md items-center justify-center p-6">
-        <div className="w-full rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-lg dark:border-slate-800 dark:bg-slate-900">
+        <form
+          onSubmit={handleUnlockWithPassword}
+          className="w-full rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-lg dark:border-slate-800 dark:bg-slate-900"
+        >
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300">
             <Lock className="h-7 w-7" />
           </div>
           <h1 className="mt-4 text-xl font-extrabold">نشست مدیریت قفل شد</h1>
           <p className="mt-2 text-xs leading-6 text-slate-500">
-            برای حفاظت از کلیدهای sms.ir و اطلاعات کاربران، لطفاً هویت خود را مجدداً تایید کنید.
+            برای بازگشایی مجدد پنل، رمز عبور مدیر ({principal.email}) را وارد کنید.
           </p>
+          <input
+            type="password"
+            required
+            dir="ltr"
+            placeholder="رمز عبور مدیریت..."
+            value={unlockPassword}
+            onChange={(e) => setUnlockPassword(e.target.value)}
+            className="mt-4 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-slate-800"
+          />
+          {statusMsg && statusMsg.type === "error" && (
+            <p className="mt-3 rounded-xl bg-red-50 p-2.5 text-xs text-red-700 dark:bg-red-950/60 dark:text-red-300">
+              {statusMsg.text}
+            </p>
+          )}
           <button
-            type="button"
-            onClick={handleReverifyUnlock}
+            type="submit"
             disabled={authBusy}
-            className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 py-3 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+            className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 py-3 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
           >
             <ShieldCheck className="h-4 w-4" />
-            {authBusy ? "در حال بررسی..." : "تایید مجدد با جیمیل و بازگشایی"}
+            {authBusy ? "در حال بررسی..." : "تایید رمز و بازگشایی"}
           </button>
           <button
             type="button"
@@ -492,10 +835,12 @@ export default function AdminDashboard() {
           >
             خروج کامل از پنل
           </button>
-        </div>
+        </form>
       </main>
     );
   }
+
+  const isSuperAdmin = principal.role === "SUPER_ADMIN";
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
@@ -512,16 +857,16 @@ export default function AdminDashboard() {
                   پنل مدیریت پیشرفته روزچین
                 </h1>
                 <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  {isSuperAdmin ? "Super Admin" : myAllowlistEntry?.role ?? "Admin"}
+                  {principal.role}
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                دیتابیس: <span className="font-mono">{FIRESTORE_DATABASE_ID.slice(0, 24)}...</span> •{" "}
+                دیتابیس مستقل PostgreSQL (بدون VPN) •{" "}
                 {remoteExists === false
                   ? "تنظیمات اولیه آماده ثبت"
                   : config.updatedAt
                     ? `آخرین بروزرسانی: ${config.updatedAt}`
-                    : "همگام‌سازی زنده فعال"}
+                    : "متصل به سرور داخلی"}
               </p>
             </div>
           </div>
@@ -554,6 +899,17 @@ export default function AdminDashboard() {
               </button>
             </>
           )}
+
+          <button
+            type="button"
+            onClick={fetchDashboard}
+            disabled={refreshing}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            title="بروزرسانی دستی"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            بروزرسانی
+          </button>
 
           <button
             type="button"
@@ -604,10 +960,10 @@ export default function AdminDashboard() {
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
             <div>
               <p className="font-bold">
-                تنظیمات اولیه هنوز در Firestore منتشر نشده است
+                تنظیمات اولیه هنوز در دیتابیس ذخیره نشده است
               </p>
               <p className="mt-0.5 text-xs opacity-90">
-                برای همگام‌سازی لحظه‌ای تنظیمات، پیامک، بنرها و قوانین نسخه با اپلیکیشن اندروید، یک‌بار روی دکمه «ذخیره و انتشار تنظیمات» کلیک کنید.
+                برای انتشار تنظیمات پیامک، بنرها و قوانین نسخه به اپلیکیشن اندروید، یک‌بار روی دکمه «ذخیره و انتشار تنظیمات» کلیک کنید.
               </p>
             </div>
           </div>
@@ -649,7 +1005,7 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {db && activeTab === "overview" && (
+      {activeTab === "overview" && (
         <OverviewTab
           config={config}
           users={users}
@@ -670,33 +1026,38 @@ export default function AdminDashboard() {
         />
       )}
 
-      {db && activeTab === "users" && user.email && (
-        <UsersTab db={db} adminEmail={user.email} users={users} onNotify={notify} />
+      {activeTab === "users" && (
+        <UsersTab
+          adminToken={adminToken}
+          users={users}
+          onRefreshData={fetchDashboard}
+          onNotify={notify}
+        />
       )}
 
-      {db && activeTab === "notifications" && user.email && (
+      {activeTab === "notifications" && (
         <NotificationsTab
-          db={db}
-          adminEmail={user.email}
+          adminToken={adminToken}
           users={users}
           broadcasts={broadcasts}
+          onRefreshData={fetchDashboard}
           onNotify={notify}
         />
       )}
 
-      {db && activeTab === "banners" && user.email && (
+      {activeTab === "banners" && (
         <BannersTab
-          db={db}
-          adminEmail={user.email}
+          adminToken={adminToken}
           banners={banners}
+          onRefreshData={fetchDashboard}
           onNotify={notify}
         />
       )}
 
-      {db && activeTab === "settings" && (
+      {activeTab === "settings" && (
         <SettingsTab
-          db={db}
-          user={user}
+          adminToken={adminToken}
+          adminEmail={principal.email}
           config={config}
           vault={vault}
           vaultExists={vaultExists}
@@ -704,14 +1065,15 @@ export default function AdminDashboard() {
           onUpdateConfig={updateConfigField}
           onUpdateVault={updateVaultField}
           onVaultSaved={() => setVaultDirty(false)}
+          onRefreshData={fetchDashboard}
           onNotify={notify}
         />
       )}
 
-      {db && activeTab === "security" && user.email && (
+      {activeTab === "security" && (
         <SecurityTab
-          db={db}
-          currentEmail={user.email}
+          adminToken={adminToken}
+          principal={principal}
           isSuperAdmin={isSuperAdmin}
           vault={vault}
           allowlist={allowlist}
@@ -720,8 +1082,12 @@ export default function AdminDashboard() {
           onUpdateTimeoutMinutes={(m) => {
             updateVaultField("sessionTimeoutMinutes", m);
             setActiveTab("settings");
-            notify("success", "زمان قفل خودکار تغییر کرد؛ لطفاً روی ذخیره Vault در تب تنظیمات کلیک کنید.");
+            notify(
+              "success",
+              "زمان قفل خودکار تغییر کرد؛ لطفاً روی ذخیره Vault در تب تنظیمات کلیک کنید."
+            );
           }}
+          onRefreshData={fetchDashboard}
           onNotify={notify}
         />
       )}

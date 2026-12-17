@@ -1,14 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  fsFetchPublicRemoteConfig,
-  fsGetDoc,
-  fsPatchDoc,
-  fsTimestamp,
-  isServerPersistenceConfigured,
-} from "@/lib/firestoreServer";
+  isPostgresConfigured,
+  pgFetchPublicRemoteConfig,
+  pgQuery,
+} from "@/lib/postgres";
 import {
   hashEmailCredId,
-  mapUserDocToPublicDto,
+  mapUserRowToPublicDto,
   normalizeEmail,
   signSessionJwt,
   verifyPasswordScrypt,
@@ -18,19 +16,18 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json(
         {
           ok: false,
           code: "SERVER_UNCONFIGURED",
-          message:
-            "پیکربندی پایگاه‌داده در سرور تکمیل نشده است (Service Account).",
+          message: "پیکربندی پایگاه‌داده در سرور تکمیل نشده است (DATABASE_URL).",
         },
         { status: 503 }
       );
     }
 
-    const config = await fsFetchPublicRemoteConfig();
+    const config = await pgFetchPublicRemoteConfig();
     if (!config.emailAuthEnabled) {
       return NextResponse.json(
         {
@@ -61,15 +58,17 @@ export async function POST(req: NextRequest) {
     }
 
     const emailCredId = hashEmailCredId(email);
-    const credSnap = await fsGetDoc(`auth_credentials/${emailCredId}`);
+    const credRes = await pgQuery(
+      "SELECT user_id, password_hash FROM auth_credentials WHERE cred_id = $1 LIMIT 1",
+      [emailCredId]
+    );
+    const credRow = credRes.rows[0];
     const storedHash =
-      typeof credSnap?.data.passwordHash === "string"
-        ? credSnap.data.passwordHash
-        : "";
+      typeof credRow?.password_hash === "string" ? credRow.password_hash : "";
     const userId =
-      typeof credSnap?.data.userId === "string" ? credSnap.data.userId : "";
+      typeof credRow?.user_id === "string" ? credRow.user_id : "";
 
-    if (!credSnap || !userId || !verifyPasswordScrypt(rawPassword, storedHash)) {
+    if (!credRow || !userId || !verifyPasswordScrypt(rawPassword, storedHash)) {
       return NextResponse.json(
         {
           ok: false,
@@ -80,8 +79,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const userSnap = await fsGetDoc(`users/${userId}`);
-    if (!userSnap) {
+    const userRes = await pgQuery(
+      "SELECT * FROM users WHERE user_id = $1 LIMIT 1",
+      [userId]
+    );
+    const userRow = userRes.rows[0];
+    if (!userRow) {
       return NextResponse.json(
         {
           ok: false,
@@ -92,29 +95,25 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (userSnap.data.accountStatus === "SUSPENDED") {
+    if (userRow.account_status === "SUSPENDED") {
       return NextResponse.json(
         {
           ok: false,
           code: "SUSPENDED",
           message: "دسترسی این حساب کاربری توسط مدیریت محدود شده است.",
           adminNote:
-            typeof userSnap.data.adminNote === "string"
-              ? userSnap.data.adminNote
-              : null,
+            typeof userRow.admin_note === "string" ? userRow.admin_note : null,
         },
         { status: 403 }
       );
     }
 
-    const nowTs = fsTimestamp();
-    await fsPatchDoc(
-      `users/${userId}`,
-      { lastActiveAt: nowTs, updatedAt: nowTs },
-      ["lastActiveAt", "updatedAt"]
+    await pgQuery(
+      "UPDATE users SET last_active_at = NOW(), updated_at = NOW() WHERE user_id = $1",
+      [userId]
     );
 
-    const userDto = mapUserDocToPublicDto(userId, "EMAIL", userSnap.data);
+    const userDto = mapUserRowToPublicDto(userId, "EMAIL", userRow);
     const { token, expiresAtMillis } = signSessionJwt({
       sub: userId,
       provider: "EMAIL",

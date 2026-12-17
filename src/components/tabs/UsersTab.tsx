@@ -1,11 +1,11 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
-import { Firestore } from "firebase/firestore";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Ban,
   CheckCircle2,
+  Cloud,
   Eye,
   Mail,
   Phone,
@@ -20,24 +20,20 @@ import {
   ManagedUserRecord,
   UserActivityLogItem,
   UserNotificationCategory,
-  logAdminAction,
-  sendTargetedUserNotification,
-  subscribeUserActivityLogs,
-  updateUserModeration,
 } from "@/lib/adminModules";
 import { formatFaNum } from "./SharedUi";
 
 interface UsersTabProps {
-  db: Firestore;
-  adminEmail: string;
+  adminToken: string;
   users: ManagedUserRecord[];
+  onRefreshData: () => Promise<void>;
   onNotify: (type: "success" | "error", text: string) => void;
 }
 
 export default function UsersTab({
-  db,
-  adminEmail,
+  adminToken,
   users,
+  onRefreshData,
   onNotify,
 }: UsersTabProps) {
   const [searchQuery, setSearchQuery] = useState("");
@@ -116,7 +112,7 @@ export default function UsersTab({
                 <tr>
                   <th className="px-4 py-3.5 font-semibold">کاربر</th>
                   <th className="px-4 py-3.5 font-semibold">راه‌های تماس</th>
-                  <th className="px-4 py-3.5 font-semibold">رفتار و فعالیت</th>
+                  <th className="px-4 py-3.5 font-semibold">رفتار و بکاپ ابری</th>
                   <th className="px-4 py-3.5 font-semibold">دستگاه و نسخه</th>
                   <th className="px-4 py-3.5 font-semibold">وضعیت</th>
                   <th className="px-4 py-3.5 font-semibold">عملیات</th>
@@ -161,6 +157,12 @@ export default function UsersTab({
                       <p className="mt-0.5 text-slate-500">
                         {formatFaNum(u.sessionCount)} نشست • {formatFaNum(u.focusMinutesTotal)} دقیقه تمرکز
                       </p>
+                      {u.hasCloudBackup && (
+                        <span className="mt-1 inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                          <Cloud className="h-3 w-3" />
+                          بکاپ ابری ({Math.max(1, Math.round(u.cloudBackupBytes / 1024))} KB)
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3.5 text-xs text-slate-500">
                       <p>{u.deviceModel || "نامشخص"}</p>
@@ -210,10 +212,10 @@ export default function UsersTab({
 
       {selectedUser && (
         <UserInspectorModal
-          db={db}
-          adminEmail={adminEmail}
+          adminToken={adminToken}
           user={selectedUser}
           onClose={() => setSelectedUserId(null)}
+          onRefreshData={onRefreshData}
           onNotify={onNotify}
         />
       )}
@@ -222,16 +224,16 @@ export default function UsersTab({
 }
 
 function UserInspectorModal({
-  db,
-  adminEmail,
+  adminToken,
   user,
   onClose,
+  onRefreshData,
   onNotify,
 }: {
-  db: Firestore;
-  adminEmail: string;
+  adminToken: string;
   user: ManagedUserRecord;
   onClose: () => void;
+  onRefreshData: () => Promise<void>;
   onNotify: (type: "success" | "error", text: string) => void;
 }) {
   const [logs, setLogs] = useState<UserActivityLogItem[]>([]);
@@ -249,27 +251,55 @@ function UserInspectorModal({
     setAdminNote(user.adminNote);
   }, [user]);
 
+  const loadUserLogs = useCallback(async () => {
+    try {
+      const res = await fetch(
+        `/api/admin/users?userId=${encodeURIComponent(user.userId)}`,
+        {
+          headers: { Authorization: `Bearer ${adminToken}` },
+          cache: "no-store",
+        }
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        logs?: UserActivityLogItem[];
+        message?: string;
+      };
+      if (res.ok && data.ok) {
+        setLogs(data.logs ?? []);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, [adminToken, user.userId]);
+
   useEffect(() => {
-    return subscribeUserActivityLogs(
-      db,
-      user.userId,
-      (items) => setLogs(items),
-      (err) => onNotify("error", `خطا در دریافت رفتار کاربر: ${err.message}`)
-    );
-  }, [db, user.userId, onNotify]);
+    loadUserLogs();
+  }, [loadUserLogs]);
 
   async function handleSaveModeration() {
     setSavingMod(true);
     try {
-      await updateUserModeration(db, user.userId, accountStatus, adminNote);
-      await logAdminAction(
-        db,
-        adminEmail,
-        accountStatus === "SUSPENDED" ? "SUSPEND_USER" : "UPDATE_USER",
-        user.userId,
-        `وضعیت کاربر ${user.displayName} به ${accountStatus} تغییر یافت.`,
-        accountStatus === "SUSPENDED" ? "WARNING" : "INFO"
-      );
+      const res = await fetch("/api/admin/users", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          userId: user.userId,
+          accountStatus,
+          adminNote,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "خطا در ذخیره وضعیت کاربر.");
+      }
+      await onRefreshData();
       onNotify("success", "وضعیت و یادداشت کاربر ذخیره شد.");
     } catch (err) {
       onNotify(
@@ -284,28 +314,33 @@ function UserInspectorModal({
   async function handleSendDirectMessage() {
     setSendingMsg(true);
     try {
-      await sendTargetedUserNotification(
-        db,
-        {
+      const res = await fetch("/api/admin/notifications", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          kind: "user",
           userId: user.userId,
           title: msgTitle,
           body: msgBody,
           category: msgCategory,
           actionLabel: "",
           actionUrl: "",
-        },
-        adminEmail
-      );
-      await logAdminAction(
-        db,
-        adminEmail,
-        "SEND_USER_NOTIFICATION",
-        user.userId,
-        `اعلان اختصاصی «${msgTitle.trim()}» برای کاربر ${user.displayName} ارسال شد.`,
-        "INFO"
-      );
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "خطا در ارسال پیام اختصاصی.");
+      }
       setMsgTitle("");
       setMsgBody("");
+      await onRefreshData();
+      await loadUserLogs();
       onNotify("success", "اعلان اختصاصی برای کاربر ارسال شد.");
     } catch (err) {
       onNotify(
@@ -424,7 +459,7 @@ function UserInspectorModal({
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
                 >
                   <option value="INFO">اطلاع‌رسانی (INFO)</option>
-                  <option value="SUPPORT">پشتیبانی (SUPPORT)</option>
+                  <option value="SUPPORT">پاسخ پشتیبانی (SUPPORT)</option>
                   <option value="REWARD">هدیه / قدردانی (REWARD)</option>
                   <option value="WARNING">هشدار (WARNING)</option>
                 </select>

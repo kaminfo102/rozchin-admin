@@ -1,11 +1,10 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { getAuth } from "firebase/auth";
-import { Firestore } from "firebase/firestore";
 import {
   CheckCircle2,
   Clock,
+  KeyRound,
   Lock,
   Plus,
   Search,
@@ -21,73 +20,91 @@ import {
   AdminAuditLogItem,
   AdminRole,
   AdminVaultData,
-  deleteAdminAllowlistEntry,
-  logAdminAction,
-  upsertAdminAllowlistEntry,
 } from "@/lib/adminModules";
-import { ADMIN_EMAIL } from "@/lib/firebase";
+
+interface AdminPrincipalInfo {
+  email: string;
+  role: AdminRole;
+  label: string;
+  phoneNumber: string;
+}
 
 interface SecurityTabProps {
-  db: Firestore;
-  currentEmail: string;
+  adminToken: string;
+  principal: AdminPrincipalInfo;
   isSuperAdmin: boolean;
   vault: AdminVaultData;
   allowlist: AdminAllowlistEntry[];
   auditLogs: AdminAuditLogItem[];
   onLockNow: () => void;
   onUpdateTimeoutMinutes: (minutes: number) => void;
+  onRefreshData: () => Promise<void>;
   onNotify: (type: "success" | "error", text: string) => void;
 }
 
 export default function SecurityTab({
-  db,
-  currentEmail,
+  adminToken,
+  principal,
   isSuperAdmin,
   vault,
   allowlist,
   auditLogs,
   onLockNow,
   onUpdateTimeoutMinutes,
+  onRefreshData,
   onNotify,
 }: SecurityTabProps) {
   const [newEmail, setNewEmail] = useState("");
   const [newLabel, setNewLabel] = useState("");
+  const [newPhone, setNewPhone] = useState("");
+  const [newPassword, setNewPassword] = useState("");
   const [newRole, setNewRole] = useState<AdminRole>("MODERATOR");
   const [addingAdmin, setAddingAdmin] = useState(false);
 
+  const [ownPhone, setOwnPhone] = useState(principal.phoneNumber || "");
+  const [ownPassword, setOwnPassword] = useState("");
+  const [savingOwn, setSavingOwn] = useState(false);
+
   const [logSearch, setLogSearch] = useState("");
   const [serverHealth, setServerHealth] = useState<{
+    postgresConfigured: boolean;
+    postgresOk: boolean;
     jwtSecretConfigured: boolean;
-    serviceAccountEnvPresent: boolean;
-    firestoreAdminTokenOk: boolean;
+    envAdminConfigured: boolean;
     smsKeyPresent: boolean;
+    backupVaultCount: number;
   } | null>(null);
+
+  useEffect(() => {
+    setOwnPhone(principal.phoneNumber || "");
+  }, [principal.phoneNumber]);
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const user = getAuth().currentUser;
-        if (!user) return;
-        const token = await user.getIdToken();
         const res = await fetch("/api/admin/server-health", {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Authorization: `Bearer ${adminToken}` },
           cache: "no-store",
         });
         if (!res.ok) return;
         const data = (await res.json()) as {
           ok?: boolean;
+          postgresConfigured?: boolean;
+          postgresOk?: boolean;
           jwtSecretConfigured?: boolean;
-          serviceAccountEnvPresent?: boolean;
-          firestoreAdminTokenOk?: boolean;
+          envAdminConfigured?: boolean;
           smsKeyPresent?: boolean;
+          backupVaultCount?: number;
         };
         if (active && data.ok) {
           setServerHealth({
+            postgresConfigured: Boolean(data.postgresConfigured),
+            postgresOk: Boolean(data.postgresOk),
             jwtSecretConfigured: Boolean(data.jwtSecretConfigured),
-            serviceAccountEnvPresent: Boolean(data.serviceAccountEnvPresent),
-            firestoreAdminTokenOk: Boolean(data.firestoreAdminTokenOk),
+            envAdminConfigured: Boolean(data.envAdminConfigured),
             smsKeyPresent: Boolean(data.smsKeyPresent),
+            backupVaultCount: Number(data.backupVaultCount ?? 0),
           });
         }
       } catch {
@@ -97,7 +114,7 @@ export default function SecurityTab({
     return () => {
       active = false;
     };
-  }, [currentEmail]);
+  }, [adminToken, principal.email]);
 
   const filteredLogs = useMemo(() => {
     const q = logSearch.trim().toLowerCase();
@@ -111,31 +128,74 @@ export default function SecurityTab({
     );
   }, [auditLogs, logSearch]);
 
+  async function handleUpdateOwnCredentials(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingOwn(true);
+    try {
+      const res = await fetch("/api/admin/security", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          action: "update_own_credentials",
+          newPassword: ownPassword,
+          phoneNumber: ownPhone.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "بروزرسانی اطلاعات ورود ناموفق بود.");
+      }
+      setOwnPassword("");
+      await onRefreshData();
+      onNotify("success", "مشخصات امنیتی حساب مدیر بروزرسانی شد.");
+    } catch (err) {
+      onNotify(
+        "error",
+        err instanceof Error ? err.message : "خطا در بروزرسانی مشخصات مدیر."
+      );
+    } finally {
+      setSavingOwn(false);
+    }
+  }
+
   async function handleAddCoAdmin(e: React.FormEvent) {
     e.preventDefault();
     if (!isSuperAdmin) return;
     setAddingAdmin(true);
     try {
-      await upsertAdminAllowlistEntry(
-        db,
-        {
+      const res = await fetch("/api/admin/security", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
           email: newEmail,
           label: newLabel,
           role: newRole,
+          phoneNumber: newPhone,
+          password: newPassword,
           active: true,
-        },
-        currentEmail
-      );
-      await logAdminAction(
-        db,
-        currentEmail,
-        "ADD_CO_ADMIN",
-        newEmail.trim().toLowerCase(),
-        `دسترسی ${newRole} برای ${newEmail.trim().toLowerCase()} ثبت شد.`,
-        "SECURITY"
-      );
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "ثبت مدیر همکار ناموفق بود.");
+      }
       setNewEmail("");
       setNewLabel("");
+      setNewPhone("");
+      setNewPassword("");
+      await onRefreshData();
       onNotify("success", "مدیر همکار با موفقیت به لیست مجاز اضافه شد.");
     } catch (err) {
       onNotify(
@@ -150,24 +210,25 @@ export default function SecurityTab({
   async function handleToggleCoAdmin(entry: AdminAllowlistEntry) {
     if (!isSuperAdmin) return;
     try {
-      await upsertAdminAllowlistEntry(
-        db,
-        {
-          email: entry.email,
-          label: entry.label,
-          role: entry.role,
-          active: !entry.active,
+      const res = await fetch("/api/admin/security", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
         },
-        currentEmail
-      );
-      await logAdminAction(
-        db,
-        currentEmail,
-        "TOGGLE_CO_ADMIN",
-        entry.email,
-        `وضعیت دسترسی ${entry.email} به ${!entry.active ? "فعال" : "غیرفعال"} تغییر کرد.`,
-        "SECURITY"
-      );
+        body: JSON.stringify({
+          email: entry.email,
+          active: !entry.active,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "تغییر وضعیت ناموفق بود.");
+      }
+      await onRefreshData();
     } catch (err) {
       onNotify(
         "error",
@@ -179,15 +240,21 @@ export default function SecurityTab({
   async function handleDeleteCoAdmin(entry: AdminAllowlistEntry) {
     if (!isSuperAdmin) return;
     try {
-      await deleteAdminAllowlistEntry(db, entry.email);
-      await logAdminAction(
-        db,
-        currentEmail,
-        "REMOVE_CO_ADMIN",
-        entry.email,
-        `دسترسی مدیریت ${entry.email} لغو و حذف شد.`,
-        "SECURITY"
+      const res = await fetch(
+        `/api/admin/security?email=${encodeURIComponent(entry.email)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }
       );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "حذف مدیر همکار ناموفق بود.");
+      }
+      await onRefreshData();
       onNotify("success", "مدیر همکار حذف شد.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : "حذف ناموفق بود.");
@@ -197,12 +264,12 @@ export default function SecurityTab({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        {/* Session Hardening */}
+        {/* Session Hardening & Own Admin Credentials */}
         <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <ShieldCheck className="h-5 w-5 text-emerald-600" />
-              <h2 className="text-base font-bold">امنیت نشست و قفل خودکار پنل</h2>
+              <h2 className="text-base font-bold">امنیت نشست و مشخصات مدیر</h2>
             </div>
             <span className="rounded-full bg-emerald-100 px-3 py-1 text-[11px] font-bold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
               {isSuperAdmin ? "مدیر ارشد (Super Admin)" : "مدیر همکار"}
@@ -211,14 +278,51 @@ export default function SecurityTab({
 
           <div className="space-y-4">
             <div className="rounded-2xl bg-slate-50 p-4 text-xs dark:bg-slate-950/50">
-              <p className="text-slate-500">حساب جیمیل احراز هویت‌شده:</p>
+              <p className="text-slate-500">حساب مدیر فعال فعلی:</p>
               <p className="mt-1 font-mono font-bold text-slate-900 dark:text-white" dir="ltr">
-                {currentEmail}
+                {principal.email} ({principal.label})
               </p>
-              <p className="mt-2 text-slate-500">
-                مدیر ارشد ریشه: <span className="font-mono" dir="ltr">{ADMIN_EMAIL}</span>
-              </p>
+              {principal.phoneNumber && (
+                <p className="mt-1 font-mono text-[11px] text-emerald-700 dark:text-emerald-300" dir="ltr">
+                  Mobile OTP: {principal.phoneNumber}
+                </p>
+              )}
             </div>
+
+            <form
+              onSubmit={handleUpdateOwnCredentials}
+              className="space-y-2.5 rounded-2xl border border-slate-200/80 p-4 dark:border-slate-800"
+            >
+              <div className="flex items-center gap-2 text-xs font-bold">
+                <KeyRound className="h-4 w-4 text-emerald-600" />
+                <span>تنظیم موبایل OTP یا رمز عبور جدید برای ورود به پنل</span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="tel"
+                  dir="ltr"
+                  placeholder="موبایل مدیر (0912...)"
+                  value={ownPhone}
+                  onChange={(e) => setOwnPhone(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
+                />
+                <input
+                  type="password"
+                  dir="ltr"
+                  placeholder="رمز جدید (اختیاری، حداقل ۸ کاراکتر)"
+                  value={ownPassword}
+                  onChange={(e) => setOwnPassword(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingOwn}
+                className="w-full rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {savingOwn ? "در حال ذخیره..." : "ثبت / بروزرسانی مشخصات ورود مدیر"}
+              </button>
+            </form>
 
             <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 p-4 dark:border-slate-800">
               <div className="flex items-center gap-2.5">
@@ -253,33 +357,39 @@ export default function SecurityTab({
             </button>
 
             <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-4 text-xs leading-6 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
-              <p className="font-bold">خلاصه تدابیر امنیتی Zero-Trust فعال:</p>
+              <p className="font-bold">خلاصه تدابیر امنیتی مستقل (بدون VPN):</p>
               <ul className="mt-1 list-disc space-y-1 pr-4">
-                <li>جداسازی کامل ورود کاربران اپ از Firebase Auth با نشست JWT اختصاصی بک‌اند</li>
-                <li>جداسازی کلیدهای حساس پیامک در `/admin_vault/sms_secrets` (غیرقابل‌دسترسی برای اپ کاربر)</li>
-                <li>بررسی سمت سرور توکن گوگل، هش رمزهای عبور با scrypt و محدودیت نرخ ارسال OTP</li>
-                <li>ثبت تغییرناپذیر تمام عملیات حساس مدیریتی در `/admin_audit_logs`</li>
+                <li>ذخیره کل داده‌ها و فایل‌های بکاپ رمزگذاری‌شده کاربران در PostgreSQL سرور</li>
+                <li>جداسازی کلیدهای حساس پیامک در مخزن امن سمت سرور (غیرقابل‌دسترسی برای کلاینت)</li>
+                <li>احراز هویت دوحالته (موبایل OTP / ایمیل و رمز عبور) با هش scrypt و نشست JWT</li>
+                <li>ثبت تمام عملیات حساس مدیریتی در جدول حسابرسی PostgreSQL</li>
               </ul>
             </div>
 
             {serverHealth && (
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs dark:border-slate-800 dark:bg-slate-950/50">
-                <div className="mb-2 flex items-center gap-2 font-bold text-slate-800 dark:text-white">
-                  <Server className="h-4 w-4 text-emerald-600" />
-                  وضعیت متغیرهای امنیتی سرور (Vercel Env)
+                <div className="mb-2 flex items-center justify-between font-bold text-slate-800 dark:text-white">
+                  <span className="flex items-center gap-2">
+                    <Server className="h-4 w-4 text-emerald-600" />
+                    وضعیت متغیرها و سرویس‌های سرور (Vercel / Host)
+                  </span>
+                  <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
+                    {serverHealth.backupVaultCount} بکاپ ابری ذخیره‌شده
+                  </span>
                 </div>
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  <HealthBadge label="DATABASE_URL (PostgreSQL)" ok={serverHealth.postgresConfigured && serverHealth.postgresOk} />
                   <HealthBadge label="AUTH_JWT_SECRET" ok={serverHealth.jwtSecretConfigured} />
-                  <HealthBadge label="FIREBASE_SERVICE_ACCOUNT" ok={serverHealth.serviceAccountEnvPresent && serverHealth.firestoreAdminTokenOk} />
                   <HealthBadge label="SMS_IR_API_KEY / Vault" ok={serverHealth.smsKeyPresent} />
+                  <HealthBadge label="ADMIN_PASSCODE (Env Override)" ok={serverHealth.envAdminConfigured} />
                 </div>
-                {(!serverHealth.jwtSecretConfigured || !serverHealth.firestoreAdminTokenOk) && (
+                {(!serverHealth.jwtSecretConfigured || !serverHealth.postgresOk) && (
                   <p className="mt-2 text-[11px] leading-5 text-amber-700 dark:text-amber-300">
-                    برای عملکرد پایدار ورود موبایل، ایمیل و جیمیل در بک‌اند، متغیرهای
-                    <code className="mx-1 font-mono">AUTH_JWT_SECRET</code>
+                    برای عملکرد پایدار پنل و اپلیکیشن، متغیرهای
+                    <code className="mx-1 font-mono">DATABASE_URL</code>
                     و
-                    <code className="mx-1 font-mono">FIREBASE_SERVICE_ACCOUNT_JSON</code>
-                    را در تنظیمات Environment Variables هاست (Vercel) ثبت کنید.
+                    <code className="mx-1 font-mono">AUTH_JWT_SECRET</code>
+                    را در تنظیمات Environment Variables هاست ثبت کنید.
                   </p>
                 )}
               </div>
@@ -297,7 +407,7 @@ export default function SecurityTab({
           {!isSuperAdmin ? (
             <div className="rounded-2xl bg-amber-50 p-4 text-xs text-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
               <ShieldAlert className="mb-1 h-4 w-4" />
-              فقط مدیر ارشد (<span className="font-mono">{ADMIN_EMAIL}</span>) مجاز به افزودن یا حذف مدیران همکار است.
+              فقط مدیر ارشد (Super Admin) مجاز به افزودن یا حذف مدیران همکار است.
             </div>
           ) : (
             <>
@@ -307,7 +417,7 @@ export default function SecurityTab({
                     type="email"
                     required
                     dir="ltr"
-                    placeholder="co-admin@gmail.com"
+                    placeholder="co-admin@example.com"
                     value={newEmail}
                     onChange={(e) => setNewEmail(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
@@ -319,6 +429,24 @@ export default function SecurityTab({
                     placeholder="نام یا سمت همکار"
                     value={newLabel}
                     onChange={(e) => setNewLabel(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <input
+                    type="password"
+                    dir="ltr"
+                    placeholder="رمز عبور اولیه (حداقل ۸ کاراکتر)"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <input
+                    type="tel"
+                    dir="ltr"
+                    placeholder="موبایل برای ورود OTP (اختیاری)"
+                    value={newPhone}
+                    onChange={(e) => setNewPhone(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
                   />
                 </div>
@@ -345,7 +473,7 @@ export default function SecurityTab({
               <div className="mt-5 space-y-2.5">
                 {allowlist.length === 0 ? (
                   <p className="rounded-2xl bg-slate-50 p-4 text-xs text-slate-500 dark:bg-slate-950/40">
-                    هیچ مدیر همکاری ثبت نشده است؛ فعلاً تنها حساب شما دسترسی دارد.
+                    هیچ مدیر دیگری در دیتابیس ثبت نشده است.
                   </p>
                 ) : (
                   allowlist.map((entry) => (
@@ -357,6 +485,7 @@ export default function SecurityTab({
                         <p className="font-bold">{entry.label}</p>
                         <p className="font-mono text-[11px] text-slate-500" dir="ltr">
                           {entry.email} • {entry.role}
+                          {entry.phoneNumber ? ` • ${entry.phoneNumber}` : ""}
                         </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
@@ -393,7 +522,7 @@ export default function SecurityTab({
       <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
           <h3 className="text-base font-bold">
-            گزارش حسابرسی تغییرناپذیر مدیران (Audit Logs - {filteredLogs.length})
+            گزارش حسابرسی مدیران (Audit Logs - {filteredLogs.length})
           </h3>
           <div className="relative w-full sm:w-72">
             <Search className="pointer-events-none absolute right-3 top-2.5 h-4 w-4 text-slate-400" />

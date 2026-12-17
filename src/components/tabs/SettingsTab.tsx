@@ -1,8 +1,6 @@
 "use client";
 
 import React, { useState } from "react";
-import { User } from "firebase/auth";
-import { Firestore } from "firebase/firestore";
 import {
   Cloud,
   Database,
@@ -15,18 +13,13 @@ import {
   Send,
   Smartphone,
 } from "lucide-react";
-import {
-  AdminVaultData,
-  logAdminAction,
-  saveAdminVault,
-} from "@/lib/adminModules";
-import { FIRESTORE_DATABASE_ID, PROJECT_ID } from "@/lib/firebase";
+import { AdminVaultData, BackupStorageMode } from "@/lib/adminModules";
 import { RemoteAppConfig } from "@/lib/remoteConfig";
 import { SwitchRow } from "./SharedUi";
 
 interface SettingsTabProps {
-  db: Firestore;
-  user: User;
+  adminToken: string;
+  adminEmail: string;
   config: RemoteAppConfig;
   vault: AdminVaultData;
   vaultExists: boolean | null;
@@ -40,12 +33,13 @@ interface SettingsTabProps {
     value: AdminVaultData[K]
   ) => void;
   onVaultSaved: () => void;
+  onRefreshData: () => Promise<void>;
   onNotify: (type: "success" | "error", text: string) => void;
 }
 
 export default function SettingsTab({
-  db,
-  user,
+  adminToken,
+  adminEmail,
   config,
   vault,
   vaultExists,
@@ -53,6 +47,7 @@ export default function SettingsTab({
   onUpdateConfig,
   onUpdateVault,
   onVaultSaved,
+  onRefreshData,
   onNotify,
 }: SettingsTabProps) {
   const [showApiKey, setShowApiKey] = useState(false);
@@ -61,20 +56,26 @@ export default function SettingsTab({
   const [sendingTestSms, setSendingTestSms] = useState(false);
 
   async function handleSaveVault() {
-    if (!user.email) return;
     setSavingVault(true);
     try {
-      await saveAdminVault(db, vault, user.email);
-      await logAdminAction(
-        db,
-        user.email,
-        "UPDATE_ADMIN_VAULT",
-        "admin_vault/sms_secrets",
-        "تنظیمات محرمانه sms.ir و Firebase Vault بروزرسانی شد.",
-        "SECURITY"
-      );
+      const res = await fetch("/api/admin/config", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ type: "vault", vault }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "ذخیره Vault با خطا مواجه شد.");
+      }
       onVaultSaved();
-      onNotify("success", "تنظیمات امن Vault با موفقیت در Firestore ذخیره شد.");
+      await onRefreshData();
+      onNotify("success", "تنظیمات محرمانه Vault با موفقیت در دیتابیس ذخیره شد.");
     } catch (err) {
       onNotify(
         "error",
@@ -92,12 +93,11 @@ export default function SettingsTab({
     }
     setSendingTestSms(true);
     try {
-      const idToken = await user.getIdToken();
       const res = await fetch("/api/admin/test-sms", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`,
+          Authorization: `Bearer ${adminToken}`,
         },
         body: JSON.stringify({
           mobile: testMobile.trim(),
@@ -112,16 +112,7 @@ export default function SettingsTab({
       if (!res.ok || !data.ok) {
         throw new Error(data.message || "ارسال پیامک تستی ناموفق بود.");
       }
-      if (user.email) {
-        await logAdminAction(
-          db,
-          user.email,
-          "TEST_SMS_DISPATCH",
-          testMobile.trim(),
-          `پیامک تستی با قالب ${config.smsTemplateId} ارسال شد.`,
-          "INFO"
-        );
-      }
+      await onRefreshData();
       onNotify("success", data.message || "پیامک تستی ارسال شد.");
     } catch (err) {
       onNotify(
@@ -136,13 +127,13 @@ export default function SettingsTab({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        {/* Card 1: SMS Secrets Vault (Protected /admin_vault/sms_secrets) */}
+        {/* Card 1: SMS & Cloud Vault (Server-Only Secrets) */}
         <section className="rounded-3xl border border-amber-200/80 bg-white p-6 shadow-sm dark:border-amber-900/60 dark:bg-slate-900">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <Lock className="h-5 w-5 text-amber-600" />
               <h2 className="text-base font-bold">
-                گاوصندوق کلیدهای محرمانه sms.ir و Firebase (فقط مدیر)
+                گاوصندوق امن sms.ir و فضای پشتیبان سرور (فقط مدیر)
               </h2>
             </div>
             <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
@@ -198,34 +189,34 @@ export default function SettingsTab({
 
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                  شناسه Firebase Web Client ID
+                  مخزن فایل‌های پشتیبان رمزگذاری‌شده (.rbackup)
                 </label>
-                <input
-                  type="text"
-                  dir="ltr"
-                  maxLength={200}
-                  placeholder="1074403246094-....apps.googleusercontent.com"
-                  value={vault.firebaseWebClientId}
+                <select
+                  value={vault.backupStorageMode}
                   onChange={(e) =>
-                    onUpdateVault("firebaseWebClientId", e.target.value)
+                    onUpdateVault(
+                      "backupStorageMode",
+                      e.target.value as BackupStorageMode
+                    )
                   }
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
-                />
+                >
+                  <option value="POSTGRES">PostgreSQL Vault (پیش‌فرض امن)</option>
+                  <option value="S3">فضای ذخیره‌سازی سازگار با S3</option>
+                </select>
               </div>
             </div>
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                یادداشت پیکربندی Firebase / پروژه
+                یادداشت فنی پیکربندی سرور و کلیدها
               </label>
               <input
                 type="text"
                 maxLength={300}
-                placeholder="مثال: آخرین تاریخ چرخش کلید API یا تنظیمات OAuth کنسول..."
-                value={vault.firebaseProjectNote}
-                onChange={(e) =>
-                  onUpdateVault("firebaseProjectNote", e.target.value)
-                }
+                placeholder="مثال: آخرین تاریخ چرخش کلید پیامک یا تنظیمات پشتیبان سرور..."
+                value={vault.cloudBackupNote}
+                onChange={(e) => onUpdateVault("cloudBackupNote", e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none dark:border-slate-700 dark:bg-slate-800"
               />
             </div>
@@ -236,7 +227,7 @@ export default function SettingsTab({
                   ? "سند Vault هنوز ایجاد نشده است."
                   : vault.updatedAt
                     ? `بروزرسانی Vault: ${vault.updatedAt}`
-                    : "محافظت‌شده با Firestore Rules"}
+                    : "محافظت‌شده سمت سرور"}
               </span>
               <button
                 type="button"
@@ -277,7 +268,7 @@ export default function SettingsTab({
                 </button>
               </div>
               <p className="mt-2 text-[11px] leading-5 text-slate-500">
-                اطلاعات Vault هرگز در سند عمومی <code className="font-mono">/app_config/settings</code> قرار نمی‌گیرد تا کاربران عادی به کلید پیامک دسترسی نداشته باشند. همچنین مسیر <code className="font-mono">/api/otp/send</code> برای رله امن در دیپلوی سرور آماده است.
+                کلید پیامک هرگز در خروجی عمومی <code className="font-mono">/api/app-config</code> قرار نمی‌گیرد تا کاربران عادی به کلید API دسترسی نداشته باشند.
               </p>
             </div>
           </div>
@@ -459,7 +450,7 @@ export default function SettingsTab({
               <input
                 type="text"
                 maxLength={300}
-                placeholder="مثال: ورود با پیامک موقتاً غیرفعال است؛ از جیمیل استفاده کنید."
+                placeholder="مثال: ورود با پیامک موقتاً غیرفعال است؛ از ورود با ایمیل و رمز عبور استفاده کنید."
                 value={config.smsDisabledMessage}
                 onChange={(e) =>
                   onUpdateConfig("smsDisabledMessage", e.target.value)
@@ -470,40 +461,34 @@ export default function SettingsTab({
           </div>
         </section>
 
-        {/* Card 3: Auth, Cloud, Feature Flags & Force Update */}
+        {/* Card 3: Auth, Cloud Vault, Feature Flags */}
         <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-4 flex items-center gap-2.5">
             <KeyRound className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-bold">ورود، همگام‌سازی و کنترل ویژگی‌ها</h2>
+            <h2 className="text-base font-bold">ورود، فضای پشتیبان ابری و کنترل ویژگی‌ها</h2>
           </div>
           <div className="space-y-3">
             <SwitchRow
-              label="ورود با شماره موبایل و کد یکبار مصرف (OTP)"
-              description="سریع‌ترین و پایدارترین روش ورود برای کاربران ایران از طریق بک‌اند"
+              label="ورود سریع با شماره موبایل و کد پیامکی (OTP)"
+              description="سریع‌ترین و پایدارترین روش ورود برای کاربران ایران بدون نیاز به VPN"
               checked={config.phoneOtpEnabled}
               onChange={(v) => onUpdateConfig("phoneOtpEnabled", v)}
             />
             <SwitchRow
-              label="حساب اختصاصی ایمیل و رمز عبور (مستقل از گوگل)"
-              description="ثبت‌نام و ورود مستقیم در بک‌اند روزچین با هش scrypt و نشست JWT"
+              label="حساب اختصاصی ایمیل و رمز عبور"
+              description="ثبت‌نام و ورود مستقیم در بک‌اند روزچین با هش امن و بدون وابستگی به سرورهای خارجی"
               checked={config.emailAuthEnabled}
               onChange={(v) => onUpdateConfig("emailAuthEnabled", v)}
             />
             <SwitchRow
-              label="ورود با جیمیل از طریق بک‌اند (Google ID Token)"
-              description="بررسی توکن گوگل در سمت سرور و صدور نشست اختصاصی (بدون اتصال مستقیم به Firebase Auth)"
-              checked={config.googleSignInEnabled}
-              onChange={(v) => onUpdateConfig("googleSignInEnabled", v)}
-            />
-            <SwitchRow
-              label="همگام‌سازی ابری از طریق بک‌اند"
-              description="ذخیره و بازیابی کارها، اهداف و پروفایل همه کاربران با نشست اختصاصی بک‌اند"
+              label="همگام‌سازی ابری داده‌های کاربر روی سرور داخلی"
+              description="ذخیره و بازیابی آنی کارها، اهداف و تنظیمات کاربر برای کاربران موبایل و ایمیل"
               checked={config.cloudSyncEnabled}
               onChange={(v) => onUpdateConfig("cloudSyncEnabled", v)}
             />
             <SwitchRow
-              label="پشتیبان‌گیری رمزگذاری‌شده در Google Drive"
-              description="آپلود و بازیابی فایل .rbackup از حساب Google Drive کاربر"
+              label="پشتیبان‌گیری رمزگذاری‌شده ابری (Cloud Vault جایگزین Google Drive)"
+              description="ذخیره و بازیابی خودکار فایل بکاپ رمزگذاری‌شده (.rbackup) روی مخزن امن سرور بدون نیاز به VPN"
               checked={config.driveBackupEnabled}
               onChange={(v) => onUpdateConfig("driveBackupEnabled", v)}
             />
@@ -515,7 +500,7 @@ export default function SettingsTab({
             />
             <SwitchRow
               label="دریافت اعلان‌های عمومی و اختصاصی مدیریت"
-              description="نمایش زنگوله صندوق پیام و اعلان‌های آنی در اپ"
+              description="نمایش زنگوله صندوق پیام و همگام‌سازی پس‌زمینه اعلان‌ها در اپ"
               checked={config.notificationsEnabled}
               onChange={(v) => onUpdateConfig("notificationsEnabled", v)}
             />
@@ -528,7 +513,7 @@ export default function SettingsTab({
           </div>
         </section>
 
-        {/* Card 4: Version Control, Firebase Info & Maintenance */}
+        {/* Card 4: Version Control & Backend Info */}
         <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-4 flex items-center gap-2.5">
             <Megaphone className="h-5 w-5 text-emerald-600" />
@@ -611,13 +596,13 @@ export default function SettingsTab({
             <div className="rounded-2xl bg-slate-50 p-3.5 text-xs text-slate-600 dark:bg-slate-950/60 dark:text-slate-300">
               <div className="flex items-center gap-1.5 font-bold text-slate-800 dark:text-white">
                 <Cloud className="h-4 w-4 text-emerald-600" />
-                مشخصات اتصال Firebase پروژه
+                مشخصات زیرساخت مستقل بک‌اند (بدون VPN)
               </div>
               <p className="mt-1.5 font-mono text-[11px]" dir="ltr">
-                Project: {PROJECT_ID}
+                Database: PostgreSQL ({vault.backupStorageMode})
               </p>
               <p className="mt-0.5 font-mono text-[11px]" dir="ltr">
-                Database: {FIRESTORE_DATABASE_ID}
+                Config Feed: /api/app-config • Cloud Vault: /api/user/backup
               </p>
             </div>
           </div>
@@ -630,18 +615,18 @@ export default function SettingsTab({
           <div className="flex items-center gap-2">
             <Database className="h-4 w-4 text-emerald-600" />
             <h3 className="text-sm font-bold">
-              پیش‌نمایش زنده سند عمومی Firestore (/app_config/settings)
+              پیش‌نمایش زنده خروجی عمومی (/api/app-config)
             </h3>
           </div>
           <span className="font-mono text-xs text-slate-400" dir="ltr">
-            {PROJECT_ID}
+            PostgreSQL
           </span>
         </div>
         <pre
           dir="ltr"
           className="overflow-x-auto rounded-2xl bg-slate-950 p-4 text-xs leading-6 text-emerald-300"
         >
-          {JSON.stringify({ ...config, updatedBy: user.email }, null, 2)}
+          {JSON.stringify({ ...config, updatedBy: adminEmail }, null, 2)}
         </pre>
       </section>
     </div>

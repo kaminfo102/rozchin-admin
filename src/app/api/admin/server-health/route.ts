@@ -1,82 +1,48 @@
 import { NextRequest, NextResponse } from "next/server";
+import { authenticateAdminRequest, isEnvAdminConfigured } from "@/lib/adminAuth";
 import {
-  ADMIN_EMAIL,
-  FIREBASE_WEB_API_KEY,
-  FIRESTORE_DATABASE_ID,
-  PROJECT_ID,
-} from "@/lib/firebase";
-import {
-  getServerFirestoreAccessToken,
-  getServerSmsApiKey,
-  isServerPersistenceConfigured,
-} from "@/lib/firestoreServer";
+  isPostgresConfigured,
+  pgGetServerSmsApiKey,
+  pgQuery,
+} from "@/lib/postgres";
 import { isJwtSecretConfigured } from "@/lib/serverAuth";
 
 export const dynamic = "force-dynamic";
 
-async function isAuthorizedAdmin(idToken: string): Promise<boolean> {
-  if (!idToken) return false;
-  const lookupRes = await fetch(
-    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
-      FIREBASE_WEB_API_KEY
-    )}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idToken }),
-      cache: "no-store",
-    }
-  );
-  if (!lookupRes.ok) return false;
-  const data = (await lookupRes.json().catch(() => ({}))) as {
-    users?: Array<{ email?: string; emailVerified?: boolean }>;
-  };
-  const user = data.users?.[0];
-  if (!user?.email || user.emailVerified !== true) return false;
-  if (user.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
-    return true;
-  }
-  const allowRes = await fetch(
-    `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      PROJECT_ID
-    )}/databases/${encodeURIComponent(
-      FIRESTORE_DATABASE_ID
-    )}/documents/admin_allowlist/${encodeURIComponent(user.email)}`,
-    {
-      headers: { Authorization: `Bearer ${idToken}` },
-      cache: "no-store",
-    }
-  );
-  if (!allowRes.ok) return false;
-  const docJson = (await allowRes.json().catch(() => ({}))) as {
-    fields?: { active?: { booleanValue?: boolean } };
-  };
-  return docJson.fields?.active?.booleanValue === true;
-}
-
 export async function GET(req: NextRequest) {
-  const authHeader = req.headers.get("authorization") || "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : "";
-
-  const allowed = await isAuthorizedAdmin(idToken).catch(() => false);
-  if (!allowed) {
+  const admin = await authenticateAdminRequest(req);
+  if (!admin) {
     return NextResponse.json({ ok: false }, { status: 403 });
   }
 
+  const postgresConfigured = isPostgresConfigured();
+  let postgresOk = false;
+  let backupVaultCount = 0;
+
+  if (postgresConfigured) {
+    try {
+      await pgQuery("SELECT 1");
+      postgresOk = true;
+      const bRes = await pgQuery<{ cnt: number }>(
+        "SELECT COUNT(*)::int AS cnt FROM user_backups"
+      );
+      backupVaultCount = Number(bRes.rows[0]?.cnt ?? 0);
+    } catch {
+      postgresOk = false;
+    }
+  }
+
   const jwtSecretConfigured = isJwtSecretConfigured();
-  const serviceAccountEnvPresent = isServerPersistenceConfigured();
-  const firestoreAdminTokenOk = serviceAccountEnvPresent
-    ? Boolean(await getServerFirestoreAccessToken().catch(() => null))
-    : false;
-  const smsKeyPresent = Boolean(await getServerSmsApiKey().catch(() => ""));
+  const envAdminConfigured = isEnvAdminConfigured();
+  const smsKeyPresent = Boolean(await pgGetServerSmsApiKey().catch(() => ""));
 
   return NextResponse.json({
     ok: true,
+    postgresConfigured,
+    postgresOk,
     jwtSecretConfigured,
-    serviceAccountEnvPresent,
-    firestoreAdminTokenOk,
+    envAdminConfigured,
     smsKeyPresent,
+    backupVaultCount,
   });
 }

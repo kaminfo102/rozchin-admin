@@ -1,16 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  fsGetDoc,
-  fsPatchDoc,
-  isServerPersistenceConfigured,
-} from "@/lib/firestoreServer";
+import { isPostgresConfigured, pgQuery } from "@/lib/postgres";
 import { isValidDocId } from "@/lib/serverAuth";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json({ ok: true, skipped: true });
     }
 
@@ -24,24 +20,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, message: "Invalid event" }, { status: 400 });
     }
 
-    const snap = await fsGetDoc(`promo_banners/${bannerId}`);
-    if (!snap || snap.data.active !== true) {
-      return NextResponse.json({ ok: true, skipped: true });
-    }
-
     if (type === "IMPRESSION") {
-      const nextCount = Math.max(0, Number(snap.data.impressionCount ?? 0)) + 1;
-      await fsPatchDoc(
-        `promo_banners/${bannerId}`,
-        { impressionCount: nextCount },
-        ["impressionCount"]
+      await pgQuery(
+        "UPDATE promo_banners SET impression_count = impression_count + 1 WHERE id = $1 AND active = TRUE",
+        [bannerId]
       );
     } else {
-      const nextCount = Math.max(0, Number(snap.data.clickCount ?? 0)) + 1;
-      await fsPatchDoc(
-        `promo_banners/${bannerId}`,
-        { clickCount: nextCount },
-        ["clickCount"]
+      await pgQuery(
+        "UPDATE promo_banners SET click_count = click_count + 1 WHERE id = $1 AND active = TRUE",
+        [bannerId]
       );
     }
 

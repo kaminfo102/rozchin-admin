@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useState } from "react";
-import { Firestore } from "firebase/firestore";
 import {
   Copy,
   Edit3,
@@ -21,17 +20,13 @@ import {
   PromoBannerInput,
   PromoBannerItem,
   TargetLang,
-  deletePromoBanner,
-  logAdminAction,
-  savePromoBanner,
-  togglePromoBannerActive,
 } from "@/lib/adminModules";
 import { formatFaNum } from "./SharedUi";
 
 interface BannersTabProps {
-  db: Firestore;
-  adminEmail: string;
+  adminToken: string;
   banners: PromoBannerItem[];
+  onRefreshData: () => Promise<void>;
   onNotify: (type: "success" | "error", text: string) => void;
 }
 
@@ -60,9 +55,9 @@ function datetimeLocalToMillis(val: string): number {
 }
 
 export default function BannersTab({
-  db,
-  adminEmail,
+  adminToken,
   banners,
+  onRefreshData,
   onNotify,
 }: BannersTabProps) {
   const [form, setForm] = useState<PromoBannerInput>({ ...DEFAULT_PROMO_BANNER_INPUT });
@@ -119,16 +114,23 @@ export default function BannersTab({
     e.preventDefault();
     setSaving(true);
     try {
-      const id = await savePromoBanner(db, form, adminEmail);
-      await logAdminAction(
-        db,
-        adminEmail,
-        form.id ? "UPDATE_PROMO_BANNER" : "CREATE_PROMO_BANNER",
-        id,
-        `بنر «${form.title.trim()}» در جایگاه ${form.placement} ذخیره شد.`,
-        "INFO"
-      );
+      const res = await fetch("/api/admin/banners", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(form),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "ذخیره بنر ناموفق بود.");
+      }
       resetForm();
+      await onRefreshData();
       onNotify("success", "بنر تبلیغاتی ذخیره شد و به‌صورت زنده با اپلیکیشن همگام شد.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : "ذخیره بنر ناموفق بود.");
@@ -137,18 +139,42 @@ export default function BannersTab({
     }
   }
 
+  async function handleToggleActive(item: PromoBannerItem) {
+    try {
+      const res = await fetch("/api/admin/banners", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ id: item.id, active: !item.active }),
+      });
+      if (res.ok) {
+        await onRefreshData();
+      }
+    } catch {
+      onNotify("error", "تغییر وضعیت بنر ناموفق بود.");
+    }
+  }
+
   async function handleDelete(item: PromoBannerItem) {
     try {
-      await deletePromoBanner(db, item.id);
-      await logAdminAction(
-        db,
-        adminEmail,
-        "DELETE_PROMO_BANNER",
-        item.id,
-        `بنر «${item.title}» حذف شد.`,
-        "WARNING"
+      const res = await fetch(
+        `/api/admin/banners?id=${encodeURIComponent(item.id)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }
       );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.message || "حذف بنر ناموفق بود.");
+      }
       if (form.id === item.id) resetForm();
+      await onRefreshData();
       onNotify("success", "بنر تبلیغاتی حذف شد.");
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : "حذف بنر ناموفق بود.");
@@ -323,7 +349,7 @@ export default function BannersTab({
                   <option value="GOALS">صفحه اهداف (GOALS)</option>
                   <option value="SETTINGS">صفحه تنظیمات (SETTINGS)</option>
                   <option value="FOCUS">تایمر تمرکز (FOCUS)</option>
-                  <option value="ACCOUNT">حساب ابری و درایو (ACCOUNT)</option>
+                  <option value="ACCOUNT">حساب کاربری و پشتیبان ابری (ACCOUNT)</option>
                 </select>
               ) : (
                 <input
@@ -642,7 +668,7 @@ export default function BannersTab({
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => togglePromoBannerActive(db, b.id, !b.active)}
+                        onClick={() => handleToggleActive(b)}
                         className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold shadow-sm hover:bg-slate-100 dark:bg-slate-800"
                       >
                         {b.active ? "توقف" : "فعال"}

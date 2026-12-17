@@ -57,6 +57,7 @@ export default function OverviewTab({
   const weeklyActiveCount = users.filter(
     (u) => u.lastActiveMillis > recentActiveThreshold
   ).length;
+  const cloudBackupUsers = users.filter((u) => u.hasCloudBackup).length;
   const totalTasks = users.reduce((sum, u) => sum + u.totalTasksCount, 0);
   const completedTasks = users.reduce((sum, u) => sum + u.completedTasksCount, 0);
 
@@ -117,7 +118,7 @@ export default function OverviewTab({
         <KpiCard
           title="کاربران ثبت‌شده ابری"
           value={formatFaNum(users.length)}
-          subtitle={`${formatFaNum(activeUsersCount)} فعال • ${formatFaNum(suspendedCount)} مسدود • ${formatFaNum(weeklyActiveCount)} فعال ۷ روز اخیر`}
+          subtitle={`${formatFaNum(activeUsersCount)} فعال • ${formatFaNum(suspendedCount)} مسدود • ${formatFaNum(cloudBackupUsers)} بکاپ ابری • ${formatFaNum(weeklyActiveCount)} فعال هفته`}
           icon={<Users className="h-5 w-5" />}
           tone="emerald"
         />
@@ -215,7 +216,7 @@ export default function OverviewTab({
                 تحلیل رفتار و مدیریت کاربران
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                مشاهده ریز رویدادهای رفتاری، وضعیت مسدودی/فعال‌سازی و یادداشت مدیر
+                مشاهده ریز رویدادهای رفتاری، وضعیت پشتیبان ابری و مسدودی/فعال‌سازی
               </p>
             </button>
 
@@ -225,7 +226,7 @@ export default function OverviewTab({
               className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4 text-right transition hover:border-emerald-400 hover:bg-emerald-50/40 dark:border-slate-800 dark:bg-slate-950/40"
             >
               <p className="text-sm font-bold text-slate-900 dark:text-white">
-                مدیریت sms.ir، Firebase و بروزرسانی
+                مدیریت پیامک، فضای پشتیبان و بروزرسانی
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 تست زنده ارسال پیامک، مدیریت گاوصندوق کلیدها و کنترل نسخه اجباری اپ

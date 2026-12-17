@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isServerPersistenceConfigured } from "@/lib/firestoreServer";
+import { isPostgresConfigured } from "@/lib/postgres";
 import {
   IncomingProfilePrefs,
   SuspendedAccountError,
@@ -13,13 +13,12 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isServerPersistenceConfigured()) {
+    if (!isPostgresConfigured()) {
       return NextResponse.json(
         {
           ok: false,
           code: "SERVER_UNCONFIGURED",
-          message:
-            "پیکربندی پایگاه‌داده در سرور تکمیل نشده است (Service Account).",
+          message: "پیکربندی پایگاه‌داده در سرور تکمیل نشده است (DATABASE_URL).",
         },
         { status: 503 }
       );
@@ -57,7 +56,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Preserve active session if user is linking a phone number to an existing account
     let existingSessionUid: string | null = null;
     if (req.headers.get("authorization")?.startsWith("Bearer ")) {
       const auth = await authenticateUserRequest(req, {
